@@ -1,5 +1,9 @@
 # `npy_tensor` (`Blood-Libs/npy-tensor`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/npy-tensor@v0.1.0 --name npy_tensor` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) zero-allocation binary codec for **NumPy `.npy` (NEP-1 v1.0, v2.0, v3.0)** —
 magic `\x93NUMPY`, strict Python literal dict header parser, scalar & structured compound `DType`
 descriptors (`<f4`, `>f8`, `<i1..i8`, `>i2..i8`, `<u1..u8`, `>u2..u8`, `|b1`, `<c8`, `<c16`,
@@ -81,6 +85,27 @@ blood lint
 blood test --engine vm
 blood test --engine native
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `npyz` 0.9.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`3923607611727427810`), ABBA interleaving, and `5×` liveness gates. Full harness and all 159 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 153-npy-tensor Benchmark Workload (NumPy `.npy` v1.0 & v2.0 Multi-DType Tensor Decode)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.042 ms/call | 0.105 ms/call | **Blood 2.49× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1600 KiB | 2868 KiB | -44% |
+| **Native ELF binary** (stripped release) | 154.8 KiB | 564.4 KiB | -73% |
+| **Release build time** (cold) | 1.4s | 10.7s | 7.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.046 ms/call | 0.193 ms/call | **Blood 4.21× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 19.6 KiB / **8.2 KiB** | 297.5 KiB / 84.0 KiB | -90% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 17.7 KiB / **8.0 KiB** | 195.3 KiB / 75.0 KiB | -89% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0` (0.89s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.49× faster natively** (`0.042 ms` vs `0.105 ms`) and **Blood is 4.21× faster in WASM32** (-89% `Oz` gz), with `0 unsafe`, `caps: []`, -73% native ELF, and -44% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
