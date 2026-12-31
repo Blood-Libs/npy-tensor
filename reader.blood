@@ -1,0 +1,1098 @@
+/// Zero-allocation streaming typed element iterators (`@derive(Copy)`) over NumPy `.npy`
+/// payloads (`F32Iter`, `F64Iter`, `I8Iter`..`I64Iter`, `U8Iter`..`U64Iter`, `BoolIter`,
+/// `Complex64Iter`, `Complex128Iter`, `ByteStrIter`, `UnicodeStrIter`, `UnicodeCodePointsIter`)
+/// and structured record cursors (`RecordReader` / `RecordCursor`).
+///
+/// Every iterator validates element width and total payload byte length once up front so
+/// element-by-element decoding executes with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+namespace npy_tensor
+
+priv fn validate_data_span(data: [u8], count: u64, elem_bytes: u64) fails { NpyError } {
+    let needed: u64 = checked_mul_u64(count, elem_bytes)?
+    if data.len() < needed {
+        fail .DataLengthMismatch { expected: needed, available: data.len() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Floating-point iterators (`<f4`, `>f4`, `<f8`, `>f8`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming iterator over 32-bit IEEE-754 floats (`<f4`, `>f4`, `=f4`).
+@derive(Copy, Eq)
+pub struct F32Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub big_endian: bool
+}
+
+pub fn F32Iter.new(data: [u8], count: u64, big_endian: bool) -> F32Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 4u64)?
+    F32Iter { data, pos: 0u64, remaining: count, total: count, big_endian }
+}
+
+@inline(always)
+pub fn F32Iter.len(it: F32Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn F32Iter.is_empty(it: F32Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn F32Iter.next(mut it: F32Iter) -> Option<f32> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 4u64
+    it.remaining -= 1u64
+    .Some(load_f32_end(it.data, at, it.big_endian))
+}
+
+@inline(always)
+pub fn F32Iter.get(it: F32Iter, index: u64) -> f32 fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    load_f32_end(it.data, index * 4u64, it.big_endian)
+}
+
+/// Zero-allocation streaming iterator over 64-bit IEEE-754 doubles (`<f8`, `>f8`, `=f8`).
+@derive(Copy, Eq)
+pub struct F64Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub big_endian: bool
+}
+
+pub fn F64Iter.new(data: [u8], count: u64, big_endian: bool) -> F64Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 8u64)?
+    F64Iter { data, pos: 0u64, remaining: count, total: count, big_endian }
+}
+
+@inline(always)
+pub fn F64Iter.len(it: F64Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn F64Iter.is_empty(it: F64Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn F64Iter.next(mut it: F64Iter) -> Option<f64> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 8u64
+    it.remaining -= 1u64
+    .Some(load_f64_end(it.data, at, it.big_endian))
+}
+
+@inline(always)
+pub fn F64Iter.get(it: F64Iter, index: u64) -> f64 fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    load_f64_end(it.data, index * 8u64, it.big_endian)
+}
+
+// ---------------------------------------------------------------------------
+// Signed integer iterators (`|i1`, `<i2..i8`, `>i2..i8`, `M8`, `m8`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming iterator over signed 8-bit integers (`|i1`, `<i1`, `>i1`, `=i1`).
+@derive(Copy, Eq)
+pub struct I8Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+}
+
+pub fn I8Iter.new(data: [u8], count: u64) -> I8Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 1u64)?
+    I8Iter { data, pos: 0u64, remaining: count, total: count }
+}
+
+@inline(always)
+pub fn I8Iter.len(it: I8Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn I8Iter.is_empty(it: I8Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn I8Iter.next(mut it: I8Iter) -> Option<i8> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 1u64
+    it.remaining -= 1u64
+    .Some(it.data[at].to_i8())
+}
+
+@inline(always)
+pub fn I8Iter.get(it: I8Iter, index: u64) -> i8 fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    it.data[index].to_i8()
+}
+
+/// Zero-allocation streaming iterator over signed 16-bit integers (`<i2`, `>i2`, `=i2`).
+@derive(Copy, Eq)
+pub struct I16Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub big_endian: bool
+}
+
+pub fn I16Iter.new(data: [u8], count: u64, big_endian: bool) -> I16Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 2u64)?
+    I16Iter { data, pos: 0u64, remaining: count, total: count, big_endian }
+}
+
+@inline(always)
+pub fn I16Iter.len(it: I16Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn I16Iter.is_empty(it: I16Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn I16Iter.next(mut it: I16Iter) -> Option<i16> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 2u64
+    it.remaining -= 1u64
+    .Some(load_i16_end(it.data, at, it.big_endian))
+}
+
+@inline(always)
+pub fn I16Iter.get(it: I16Iter, index: u64) -> i16 fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    load_i16_end(it.data, index * 2u64, it.big_endian)
+}
+
+/// Zero-allocation streaming iterator over signed 32-bit integers (`<i4`, `>i4`, `=i4`).
+@derive(Copy, Eq)
+pub struct I32Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub big_endian: bool
+}
+
+pub fn I32Iter.new(data: [u8], count: u64, big_endian: bool) -> I32Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 4u64)?
+    I32Iter { data, pos: 0u64, remaining: count, total: count, big_endian }
+}
+
+@inline(always)
+pub fn I32Iter.len(it: I32Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn I32Iter.is_empty(it: I32Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn I32Iter.next(mut it: I32Iter) -> Option<i32> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 4u64
+    it.remaining -= 1u64
+    .Some(load_i32_end(it.data, at, it.big_endian))
+}
+
+@inline(always)
+pub fn I32Iter.get(it: I32Iter, index: u64) -> i32 fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    load_i32_end(it.data, index * 4u64, it.big_endian)
+}
+
+/// Zero-allocation streaming iterator over signed 64-bit integers (`<i8`, `>i8`, `=i8`,
+/// plus `datetime64` `M8[..]` and `timedelta64` `m8[..]`).
+@derive(Copy, Eq)
+pub struct I64Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub big_endian: bool
+}
+
+pub fn I64Iter.new(data: [u8], count: u64, big_endian: bool) -> I64Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 8u64)?
+    I64Iter { data, pos: 0u64, remaining: count, total: count, big_endian }
+}
+
+@inline(always)
+pub fn I64Iter.len(it: I64Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn I64Iter.is_empty(it: I64Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn I64Iter.next(mut it: I64Iter) -> Option<i64> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 8u64
+    it.remaining -= 1u64
+    .Some(load_i64_end(it.data, at, it.big_endian))
+}
+
+@inline(always)
+pub fn I64Iter.get(it: I64Iter, index: u64) -> i64 fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    load_i64_end(it.data, index * 8u64, it.big_endian)
+}
+
+// ---------------------------------------------------------------------------
+// Unsigned integer iterators (`|u1`, `<u2..u8`, `>u2..u8`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming iterator over unsigned 8-bit integers (`|u1`, `<u1`, `>u1`, `=u1`).
+@derive(Copy, Eq)
+pub struct U8Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+}
+
+pub fn U8Iter.new(data: [u8], count: u64) -> U8Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 1u64)?
+    U8Iter { data, pos: 0u64, remaining: count, total: count }
+}
+
+@inline(always)
+pub fn U8Iter.len(it: U8Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn U8Iter.is_empty(it: U8Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn U8Iter.next(mut it: U8Iter) -> Option<u8> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 1u64
+    it.remaining -= 1u64
+    .Some(it.data[at])
+}
+
+@inline(always)
+pub fn U8Iter.get(it: U8Iter, index: u64) -> u8 fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    it.data[index]
+}
+
+/// Zero-allocation streaming iterator over unsigned 16-bit integers (`<u2`, `>u2`, `=u2`).
+@derive(Copy, Eq)
+pub struct U16Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub big_endian: bool
+}
+
+pub fn U16Iter.new(data: [u8], count: u64, big_endian: bool) -> U16Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 2u64)?
+    U16Iter { data, pos: 0u64, remaining: count, total: count, big_endian }
+}
+
+@inline(always)
+pub fn U16Iter.len(it: U16Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn U16Iter.is_empty(it: U16Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn U16Iter.next(mut it: U16Iter) -> Option<u16> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 2u64
+    it.remaining -= 1u64
+    .Some(load_u16_end(it.data, at, it.big_endian))
+}
+
+@inline(always)
+pub fn U16Iter.get(it: U16Iter, index: u64) -> u16 fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    load_u16_end(it.data, index * 2u64, it.big_endian)
+}
+
+/// Zero-allocation streaming iterator over unsigned 32-bit integers (`<u4`, `>u4`, `=u4`).
+@derive(Copy, Eq)
+pub struct U32Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub big_endian: bool
+}
+
+pub fn U32Iter.new(data: [u8], count: u64, big_endian: bool) -> U32Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 4u64)?
+    U32Iter { data, pos: 0u64, remaining: count, total: count, big_endian }
+}
+
+@inline(always)
+pub fn U32Iter.len(it: U32Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn U32Iter.is_empty(it: U32Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn U32Iter.next(mut it: U32Iter) -> Option<u32> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 4u64
+    it.remaining -= 1u64
+    .Some(load_u32_end(it.data, at, it.big_endian))
+}
+
+@inline(always)
+pub fn U32Iter.get(it: U32Iter, index: u64) -> u32 fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    load_u32_end(it.data, index * 4u64, it.big_endian)
+}
+
+/// Zero-allocation streaming iterator over unsigned 64-bit integers (`<u8`, `>u8`, `=u8`).
+@derive(Copy, Eq)
+pub struct U64Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub big_endian: bool
+}
+
+pub fn U64Iter.new(data: [u8], count: u64, big_endian: bool) -> U64Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 8u64)?
+    U64Iter { data, pos: 0u64, remaining: count, total: count, big_endian }
+}
+
+@inline(always)
+pub fn U64Iter.len(it: U64Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn U64Iter.is_empty(it: U64Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn U64Iter.next(mut it: U64Iter) -> Option<u64> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 8u64
+    it.remaining -= 1u64
+    .Some(load_u64_end(it.data, at, it.big_endian))
+}
+
+@inline(always)
+pub fn U64Iter.get(it: U64Iter, index: u64) -> u64 fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    load_u64_end(it.data, index * 8u64, it.big_endian)
+}
+
+// ---------------------------------------------------------------------------
+// Boolean iterator (`|b1`, strictly validating `0` or `1`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming iterator over NumPy booleans (`|b1`), validating every byte is `0` or `1`.
+@derive(Copy, Eq)
+pub struct BoolIter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+}
+
+pub fn BoolIter.new(data: [u8], count: u64) -> BoolIter from { data } fails { NpyError } {
+    validate_data_span(data, count, 1u64)?
+    BoolIter { data, pos: 0u64, remaining: count, total: count }
+}
+
+@inline(always)
+pub fn BoolIter.len(it: BoolIter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn BoolIter.is_empty(it: BoolIter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn BoolIter.next(mut it: BoolIter) -> Option<bool> fails { NpyError } {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    let b: u8 = it.data[at]
+    if b >= 2u8 {
+        fail .InvalidBoolByte { offset: at, value: b }
+    }
+    it.pos = at + 1u64
+    it.remaining -= 1u64
+    .Some(b != 0u8)
+}
+
+@inline(always)
+pub fn BoolIter.get(it: BoolIter, index: u64) -> bool fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    let b: u8 = it.data[index]
+    if b >= 2u8 {
+        fail .InvalidBoolByte { offset: index, value: b }
+    }
+    b != 0u8
+}
+
+// ---------------------------------------------------------------------------
+// Complex floating-point iterators (`<c8`/`>c8` and `<c16`/`>c16`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming iterator over complex64 pairs `(re: f32, im: f32)` (`<c8`, `>c8`, `=c8`).
+@derive(Copy, Eq)
+pub struct Complex64Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub big_endian: bool
+}
+
+pub fn Complex64Iter.new(data: [u8], count: u64, big_endian: bool) -> Complex64Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 8u64)?
+    Complex64Iter { data, pos: 0u64, remaining: count, total: count, big_endian }
+}
+
+@inline(always)
+pub fn Complex64Iter.len(it: Complex64Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn Complex64Iter.is_empty(it: Complex64Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn Complex64Iter.next(mut it: Complex64Iter) -> Option<(f32, f32)> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 8u64
+    it.remaining -= 1u64
+    let re: f32 = load_f32_end(it.data, at, it.big_endian)
+    let im: f32 = load_f32_end(it.data, at + 4u64, it.big_endian)
+    .Some((re, im))
+}
+
+@inline(always)
+pub fn Complex64Iter.get(it: Complex64Iter, index: u64) -> (f32, f32) fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    let at: u64 = index * 8u64
+    (load_f32_end(it.data, at, it.big_endian), load_f32_end(it.data, at + 4u64, it.big_endian))
+}
+
+/// Zero-allocation streaming iterator over complex128 pairs `(re: f64, im: f64)` (`<c16`, `>c16`, `=c16`).
+@derive(Copy, Eq)
+pub struct Complex128Iter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub big_endian: bool
+}
+
+pub fn Complex128Iter.new(data: [u8], count: u64, big_endian: bool) -> Complex128Iter from { data } fails { NpyError } {
+    validate_data_span(data, count, 16u64)?
+    Complex128Iter { data, pos: 0u64, remaining: count, total: count, big_endian }
+}
+
+@inline(always)
+pub fn Complex128Iter.len(it: Complex128Iter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn Complex128Iter.is_empty(it: Complex128Iter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn Complex128Iter.next(mut it: Complex128Iter) -> Option<(f64, f64)> {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + 16u64
+    it.remaining -= 1u64
+    let re: f64 = load_f64_end(it.data, at, it.big_endian)
+    let im: f64 = load_f64_end(it.data, at + 8u64, it.big_endian)
+    .Some((re, im))
+}
+
+@inline(always)
+pub fn Complex128Iter.get(it: Complex128Iter, index: u64) -> (f64, f64) fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    let at: u64 = index * 16u64
+    (load_f64_end(it.data, at, it.big_endian), load_f64_end(it.data, at + 8u64, it.big_endian))
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-width Byte String (`|S<n>`, `|V<n>`) & Unicode (`<U<n>`, `>U<n>`) Iterators
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator yielding fixed-width `[u8]` slices for `|S<n>` or `|V<n>` arrays.
+@derive(Copy, Eq)
+pub struct ByteStrIter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub width: u64
+}
+
+pub fn ByteStrIter.new(data: [u8], count: u64, width: u64) -> ByteStrIter from { data } fails { NpyError } {
+    validate_data_span(data, count, width)?
+    ByteStrIter { data, pos: 0u64, remaining: count, total: count, width }
+}
+
+@inline(always)
+pub fn ByteStrIter.len(it: ByteStrIter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn ByteStrIter.is_empty(it: ByteStrIter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn ByteStrIter.next(mut it: ByteStrIter) -> Option<[u8]> from { it } {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + it.width
+    it.remaining -= 1u64
+    .Some(it.data[at..at + it.width])
+}
+
+/// Yield the next `|S<n>` item with trailing `0x00` NUL padding trimmed (zero-alloc).
+@inline(always)
+pub fn ByteStrIter.next_trimmed(mut it: ByteStrIter) -> Option<[u8]> from { it } {
+    match it.next() {
+        .Some(raw) => .Some(trim_trailing_nul(raw)),
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn ByteStrIter.get(it: ByteStrIter, index: u64) -> [u8] from { it } fails { NpyError } {
+    if index >= it.total {
+        fail .IndexOutOfBounds { index, limit: it.total }
+    }
+    let at: u64 = index * it.width
+    it.data[at..at + it.width]
+}
+
+/// Zero-allocation iterator over UCS-4 code points (`u32`) of a single `<U<n>` / `>U<n>` string
+/// with trailing `U+0000` padding stripped (interior `U+0000` preserved, matching NumPy).
+@derive(Copy, Eq)
+pub struct UnicodeCodePointsIter {
+    pub raw: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub big_endian: bool
+}
+
+pub fn UnicodeCodePointsIter.new(raw: [u8], big_endian: bool) -> UnicodeCodePointsIter from { raw } fails { NpyError } {
+    if raw.len() % 4u64 != 0u64 {
+        fail .DataLengthMismatch { expected: raw.len() + (4u64 - (raw.len() % 4u64)), available: raw.len() }
+    }
+    let units: u64 = raw.len() / 4u64
+    while units > 0u64 && load_u32_end(raw, (units - 1u64) * 4u64, big_endian) == 0u32 {
+        units -= 1u64
+    }
+    UnicodeCodePointsIter { raw, pos: 0u64, remaining: units, big_endian }
+}
+
+@inline(always)
+pub fn UnicodeCodePointsIter.len(it: UnicodeCodePointsIter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn UnicodeCodePointsIter.is_empty(it: UnicodeCodePointsIter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn UnicodeCodePointsIter.next(mut it: UnicodeCodePointsIter) -> Option<u32> fails { NpyError } {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    let cp: u32 = load_u32_end(it.raw, at, it.big_endian)
+    if cp >= 0x11_0000u32 {
+        fail .InvalidUnicodeCodePoint { offset: at, value: cp }
+    }
+    it.pos = at + 4u64
+    it.remaining -= 1u64
+    .Some(cp)
+}
+
+/// Decode a single fixed-width UCS-4 NumPy `<U<n>` / `>U<n>` element into an owned UTF-8 `str`
+/// (stripping trailing `U+0000` padding, rejecting surrogates and `>= 0x110000`).
+pub fn decode_unicode_str(raw: [u8], big_endian: bool) -> str fails { NpyError } {
+    let it: UnicodeCodePointsIter = UnicodeCodePointsIter.new(raw, big_endian)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(it.len())
+    loop {
+        let .Some(cp) = it.next()? else { break }
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+            fail .InvalidUnicodeCodePoint { offset: it.pos - 4u64, value: cp }
+        }
+        if cp <= 0x7Fu32 {
+            out.push_byte(cp.to_u8())
+        } else if cp <= 0x7FFu32 {
+            out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else if cp <= 0xFFFFu32 {
+            out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Zero-allocation streaming iterator over fixed-width UCS-4 Unicode strings (`<U<n>`, `>U<n>`, `=U<n>`).
+@derive(Copy, Eq)
+pub struct UnicodeStrIter {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub item_bytes: u64
+    pub big_endian: bool
+}
+
+pub fn UnicodeStrIter.new(
+    data: [u8],
+    count: u64,
+    code_units: u64,
+    big_endian: bool,
+) -> UnicodeStrIter from { data } fails { NpyError } {
+    let ib: u64 = checked_mul_u64(code_units, 4u64)?
+    validate_data_span(data, count, ib)?
+    UnicodeStrIter { data, pos: 0u64, remaining: count, total: count, item_bytes: ib, big_endian }
+}
+
+@inline(always)
+pub fn UnicodeStrIter.len(it: UnicodeStrIter) -> u64 { it.remaining }
+
+@inline(always)
+pub fn UnicodeStrIter.is_empty(it: UnicodeStrIter) -> bool { it.remaining == 0u64 }
+
+@inline(always)
+pub fn UnicodeStrIter.next_raw(mut it: UnicodeStrIter) -> Option<[u8]> from { it } {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = it.pos
+    it.pos = at + it.item_bytes
+    it.remaining -= 1u64
+    .Some(it.data[at..at + it.item_bytes])
+}
+
+/// Yield a zero-allocation `UnicodeCodePointsIter` over the next element's UCS-4 code points.
+@inline(always)
+pub fn UnicodeStrIter.next_codepoints(mut it: UnicodeStrIter) -> Option<UnicodeCodePointsIter> from { it } fails { NpyError } {
+    let .Some(raw) = it.next_raw() else { return .None }
+    .Some(UnicodeCodePointsIter.new(raw, it.big_endian)?)
+}
+
+/// Decode the next `<U<n>` / `>U<n>` element into an owned UTF-8 `str`.
+pub fn UnicodeStrIter.next_str(mut it: UnicodeStrIter) -> Option<str> fails { NpyError } {
+    let .Some(raw) = it.next_raw() else { return .None }
+    .Some(decode_unicode_str(raw, it.big_endian)?)
+}
+
+// ---------------------------------------------------------------------------
+// Structured Record Readers (`RecordReader` & `RecordCursor`, `@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation cursor over the packed wire bytes of a single structured `.npy` record.
+@derive(Copy, Eq)
+pub struct RecordCursor {
+    pub raw: [u8]
+    pub pos: u64
+}
+
+@inline(always)
+pub fn RecordCursor.new(raw: [u8]) -> RecordCursor from { raw } {
+    RecordCursor { raw, pos: 0u64 }
+}
+
+@inline(always)
+pub fn RecordCursor.remaining(c: RecordCursor) -> u64 {
+    c.raw.len() - c.pos
+}
+
+@inline(always)
+pub fn RecordCursor.slice(c: RecordCursor) -> [u8] from { c } {
+    c.raw
+}
+
+@inline(always)
+pub fn RecordCursor.seek(mut c: RecordCursor, offset: u64) fails { NpyError } {
+    if offset > c.raw.len() {
+        fail .IndexOutOfBounds { index: offset, limit: c.raw.len() }
+    }
+    c.pos = offset
+}
+
+@inline(always)
+pub fn RecordCursor.skip(mut c: RecordCursor, n: u64) fails { NpyError } {
+    if n > c.raw.len() - c.pos {
+        fail .Truncated { needed: n, available: c.raw.len() - c.pos }
+    }
+    c.pos += n
+}
+
+@inline(always)
+pub fn RecordCursor.read_u8(mut c: RecordCursor) -> u8 fails { NpyError } {
+    if c.raw.len() - c.pos < 1u64 {
+        fail .Truncated { needed: 1u64, available: c.raw.len() - c.pos }
+    }
+    let v: u8 = c.raw[c.pos]
+    c.pos += 1u64
+    v
+}
+
+@inline(always)
+pub fn RecordCursor.read_i8(mut c: RecordCursor) -> i8 fails { NpyError } {
+    c.read_u8()?.to_i8()
+}
+
+@inline(always)
+pub fn RecordCursor.read_bool(mut c: RecordCursor) -> bool fails { NpyError } {
+    let at: u64 = c.pos
+    let b: u8 = c.read_u8()?
+    if b >= 2u8 {
+        fail .InvalidBoolByte { offset: at, value: b }
+    }
+    b != 0u8
+}
+
+@inline(always)
+pub fn RecordCursor.read_u16(mut c: RecordCursor, endian: Endianness) -> u16 fails { NpyError } {
+    if c.raw.len() - c.pos < 2u64 {
+        fail .Truncated { needed: 2u64, available: c.raw.len() - c.pos }
+    }
+    let v: u16 = load_u16_end(c.raw, c.pos, endian.is_big())
+    c.pos += 2u64
+    v
+}
+
+@inline(always)
+pub fn RecordCursor.read_i16(mut c: RecordCursor, endian: Endianness) -> i16 fails { NpyError } {
+    c.read_u16(endian)?.to_i16()
+}
+
+@inline(always)
+pub fn RecordCursor.read_u32(mut c: RecordCursor, endian: Endianness) -> u32 fails { NpyError } {
+    if c.raw.len() - c.pos < 4u64 {
+        fail .Truncated { needed: 4u64, available: c.raw.len() - c.pos }
+    }
+    let v: u32 = load_u32_end(c.raw, c.pos, endian.is_big())
+    c.pos += 4u64
+    v
+}
+
+@inline(always)
+pub fn RecordCursor.read_i32(mut c: RecordCursor, endian: Endianness) -> i32 fails { NpyError } {
+    c.read_u32(endian)?.to_i32()
+}
+
+@inline(always)
+pub fn RecordCursor.read_u64(mut c: RecordCursor, endian: Endianness) -> u64 fails { NpyError } {
+    if c.raw.len() - c.pos < 8u64 {
+        fail .Truncated { needed: 8u64, available: c.raw.len() - c.pos }
+    }
+    let v: u64 = load_u64_end(c.raw, c.pos, endian.is_big())
+    c.pos += 8u64
+    v
+}
+
+@inline(always)
+pub fn RecordCursor.read_i64(mut c: RecordCursor, endian: Endianness) -> i64 fails { NpyError } {
+    c.read_u64(endian)?.to_i64()
+}
+
+@inline(always)
+pub fn RecordCursor.read_f32(mut c: RecordCursor, endian: Endianness) -> f32 fails { NpyError } {
+    std.f32.from_bits(c.read_u32(endian)?)
+}
+
+@inline(always)
+pub fn RecordCursor.read_f64(mut c: RecordCursor, endian: Endianness) -> f64 fails { NpyError } {
+    std.f64.from_bits(c.read_u64(endian)?)
+}
+
+@inline(always)
+pub fn RecordCursor.read_c8(mut c: RecordCursor, endian: Endianness) -> (f32, f32) fails { NpyError } {
+    let re: f32 = c.read_f32(endian)?
+    let im: f32 = c.read_f32(endian)?
+    (re, im)
+}
+
+@inline(always)
+pub fn RecordCursor.read_c16(mut c: RecordCursor, endian: Endianness) -> (f64, f64) fails { NpyError } {
+    let re: f64 = c.read_f64(endian)?
+    let im: f64 = c.read_f64(endian)?
+    (re, im)
+}
+
+@inline(always)
+pub fn RecordCursor.read_bytes(mut c: RecordCursor, n: u64) -> [u8] from { c } fails { NpyError } {
+    if n > c.raw.len() - c.pos {
+        fail .Truncated { needed: n, available: c.raw.len() - c.pos }
+    }
+    let start: u64 = c.pos
+    c.pos = start + n
+    c.raw[start..start + n]
+}
+
+@inline(always)
+pub fn RecordCursor.read_bytes_trimmed(mut c: RecordCursor, n: u64) -> [u8] from { c } fails { NpyError } {
+    trim_trailing_nul(c.read_bytes(n)?)
+}
+
+@inline(always)
+pub fn RecordCursor.read_unicode_codepoints(
+    mut c: RecordCursor,
+    code_units: u64,
+    endian: Endianness,
+) -> UnicodeCodePointsIter from { c } fails { NpyError } {
+    let byte_len: u64 = checked_mul_u64(code_units, 4u64)?
+    let slice: [u8] = c.read_bytes(byte_len)?
+    UnicodeCodePointsIter.new(slice, endian.is_big())?
+}
+
+/// Zero-allocation streaming cursor over fixed-width records of a structured (or plain) `.npy` array.
+@derive(Copy, Eq)
+pub struct RecordReader {
+    pub data: [u8]
+    pub pos: u64
+    pub remaining: u64
+    pub total: u64
+    pub record_bytes: u64
+}
+
+pub fn RecordReader.new(
+    data: [u8],
+    element_count: u64,
+    record_bytes: u64,
+) -> RecordReader from { data } fails { NpyError } {
+    validate_data_span(data, element_count, record_bytes)?
+    RecordReader {
+        data,
+        pos: 0u64,
+        remaining: element_count,
+        total: element_count,
+        record_bytes,
+    }
+}
+
+/// Construct a zero-allocation `RecordReader` directly from a parsed `NpyHeader` and `file_bytes`.
+pub fn RecordReader.from_header(
+    hdr: NpyHeader,
+    file_bytes: [u8],
+) -> RecordReader from { file_bytes } fails { NpyError } {
+    let rb: u64 = hdr.item_bytes()?
+    let payload: [u8] = hdr.data_slice(file_bytes)?
+    RecordReader.new(payload, hdr.element_count, rb)?
+}
+
+/// Convenience: construct a `RecordReader` from `h` and `file_bytes`.
+@inline(always)
+pub fn NpyHeader.records(h: NpyHeader, file_bytes: [u8]) -> RecordReader from { file_bytes } fails { NpyError } {
+    RecordReader.from_header(h, file_bytes)?
+}
+
+@inline(always)
+pub fn RecordReader.len(r: RecordReader) -> u64 { r.remaining }
+
+@inline(always)
+pub fn RecordReader.is_empty(r: RecordReader) -> bool { r.remaining == 0u64 }
+
+@inline(always)
+pub fn RecordReader.next_record(mut r: RecordReader) -> Option<RecordCursor> from { r } {
+    if r.remaining == 0u64 {
+        return .None
+    }
+    let at: u64 = r.pos
+    r.pos = at + r.record_bytes
+    r.remaining -= 1u64
+    .Some(RecordCursor.new(r.data[at..at + r.record_bytes]))
+}
+
+@inline(always)
+pub fn RecordReader.record_at(r: RecordReader, index: u64) -> RecordCursor from { r } fails { NpyError } {
+    if index >= r.total {
+        fail .IndexOutOfBounds { index, limit: r.total }
+    }
+    let at: u64 = index * r.record_bytes
+    RecordCursor.new(r.data[at..at + r.record_bytes])
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic typed iterator accessors on PlainNpyView (all zero-alloc)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn PlainNpyView.f32_iter(v: PlainNpyView) -> F32Iter from { v } fails { NpyError } {
+    if v.type_str.kind != .Float || v.type_str.size_bytes != 4u64 {
+        fail .DTypeMismatch
+    }
+    F32Iter.new(v.data, v.element_count, v.type_str.is_big_endian())?
+}
+
+@inline(always)
+pub fn PlainNpyView.f64_iter(v: PlainNpyView) -> F64Iter from { v } fails { NpyError } {
+    if v.type_str.kind != .Float || v.type_str.size_bytes != 8u64 {
+        fail .DTypeMismatch
+    }
+    F64Iter.new(v.data, v.element_count, v.type_str.is_big_endian())?
+}
+
+@inline(always)
+pub fn PlainNpyView.i8_iter(v: PlainNpyView) -> I8Iter from { v } fails { NpyError } {
+    if v.type_str.kind != .Int || v.type_str.size_bytes != 1u64 {
+        fail .DTypeMismatch
+    }
+    I8Iter.new(v.data, v.element_count)?
+}
+
+@inline(always)
+pub fn PlainNpyView.i16_iter(v: PlainNpyView) -> I16Iter from { v } fails { NpyError } {
+    if v.type_str.kind != .Int || v.type_str.size_bytes != 2u64 {
+        fail .DTypeMismatch
+    }
+    I16Iter.new(v.data, v.element_count, v.type_str.is_big_endian())?
+}
+
+@inline(always)
+pub fn PlainNpyView.i32_iter(v: PlainNpyView) -> I32Iter from { v } fails { NpyError } {
+    if v.type_str.kind != .Int || v.type_str.size_bytes != 4u64 {
+        fail .DTypeMismatch
+    }
+    I32Iter.new(v.data, v.element_count, v.type_str.is_big_endian())?
+}
+
+@inline(always)
+pub fn PlainNpyView.i64_iter(v: PlainNpyView) -> I64Iter from { v } fails { NpyError } {
+    let ok_kind: bool = v.type_str.kind == .Int || v.type_str.kind == .Datetime || v.type_str.kind == .Timedelta
+    if !ok_kind || v.type_str.size_bytes != 8u64 {
+        fail .DTypeMismatch
+    }
+    I64Iter.new(v.data, v.element_count, v.type_str.is_big_endian())?
+}
+
+@inline(always)
+pub fn PlainNpyView.u8_iter(v: PlainNpyView) -> U8Iter from { v } fails { NpyError } {
+    if v.type_str.kind != .Uint || v.type_str.size_bytes != 1u64 {
+        fail .DTypeMismatch
+    }
+    U8Iter.new(v.data, v.element_count)?
+}
+
+@inline(always)
+pub fn PlainNpyView.u16_iter(v: PlainNpyView) -> U16Iter from { v } fails { NpyError } {
+    if v.type_str.kind != .Uint || v.type_str.size_bytes != 2u64 {
+        fail .DTypeMismatch
+    }
+    U16Iter.new(v.data, v.element_count, v.type_str.is_big_endian())?
+}
+
+@inline(always)
+pub fn PlainNpyView.u32_iter(v: PlainNpyView) -> U32Iter from { v } fails { NpyError } {
+    if v.type_str.kind != .Uint || v.type_str.size_bytes != 4u64 {
+        fail .DTypeMismatch
+    }
+    U32Iter.new(v.data, v.element_count, v.type_str.is_big_endian())?
+}
+
+@inline(always)
+pub fn PlainNpyView.u64_iter(v: PlainNpyView) -> U64Iter from { v } fails { NpyError } {
+    if v.type_str.kind != .Uint || v.type_str.size_bytes != 8u64 {
+        fail .DTypeMismatch
+    }
+    U64Iter.new(v.data, v.element_count, v.type_str.is_big_endian())?
+}
+
+@inline(always)
+pub fn PlainNpyView.bool_iter(v: PlainNpyView) -> BoolIter from { v } fails { NpyError } {
+    if v.type_str.kind != .Bool || v.type_str.size_bytes != 1u64 {
+        fail .DTypeMismatch
+    }
+    BoolIter.new(v.data, v.element_count)?
+}
+
+@inline(always)
+pub fn PlainNpyView.c8_iter(v: PlainNpyView) -> Complex64Iter from { v } fails { NpyError } {
+    if v.type_str.kind != .Complex || v.type_str.size_bytes != 8u64 {
+        fail .DTypeMismatch
+    }
+    Complex64Iter.new(v.data, v.element_count, v.type_str.is_big_endian())?
+}
+
+@inline(always)
+pub fn PlainNpyView.c16_iter(v: PlainNpyView) -> Complex128Iter from { v } fails { NpyError } {
+    if v.type_str.kind != .Complex || v.type_str.size_bytes != 16u64 {
+        fail .DTypeMismatch
+    }
+    Complex128Iter.new(v.data, v.element_count, v.type_str.is_big_endian())?
+}
+
+@inline(always)
+pub fn PlainNpyView.bytes_iter(v: PlainNpyView) -> ByteStrIter from { v } fails { NpyError } {
+    if v.type_str.kind != .Bytes && v.type_str.kind != .Void {
+        fail .DTypeMismatch
+    }
+    ByteStrIter.new(v.data, v.element_count, v.type_str.size_bytes)?
+}
+
+@inline(always)
+pub fn PlainNpyView.unicode_iter(v: PlainNpyView) -> UnicodeStrIter from { v } fails { NpyError } {
+    if v.type_str.kind != .Unicode {
+        fail .DTypeMismatch
+    }
+    UnicodeStrIter.new(v.data, v.element_count, v.type_str.size_field(), v.type_str.is_big_endian())?
+}

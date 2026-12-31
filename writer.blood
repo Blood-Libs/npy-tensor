@@ -1,0 +1,518 @@
+/// Canonical NumPy `.npy` writer (`NpyWriter`) over `std.bytes.Bytes`.
+///
+/// Automatically selects format version `1.0` (`u16_le` header), `2.0` (`u32_le` header when
+/// padded header `> 65535` bytes), or `3.0` (`u32_le` UTF-8 header when non-ASCII field names
+/// appear), enforcing the NEP-1 64-byte alignment invariant `(preamble + header_len) % 64 == 0`
+/// padded with ASCII spaces (`0x20`) and terminated with `\n` (`0x0A`).
+namespace npy_tensor
+
+/// Canonical streaming writer for NumPy `.npy` files (scalar & structured, C-order & Fortran-order).
+pub struct NpyWriter {
+    priv buf: std.bytes.Bytes
+    priv dtype: DType
+    priv fortran_order: bool
+    priv shape: Vec<u64>
+    priv expected_elements: u64
+    priv written_elements: u64
+    priv item_bytes: u64
+    priv version: NpyVersion
+    priv data_offset: u64
+}
+
+/// Build the unpadded Python literal dictionary bytes for `(dtype, fortran_order, shape)`.
+priv fn build_header_dict(dtype: DType, fortran_order: bool, shape: [u64]) -> std.bytes.Bytes {
+    let dict: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    dict.push_str("{'descr': ")
+    dtype.write_descr(mut dict)
+    dict.push_str(", 'fortran_order': ")
+    if fortran_order {
+        dict.push_str("True")
+    } else {
+        dict.push_str("False")
+    }
+    dict.push_str(", 'shape': ")
+    write_shape_tuple(shape, mut dict)
+    dict.push_str(", }")
+    dict
+}
+
+priv fn has_non_ascii(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        if raw[i] >= 0x80u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Compute exact 64-byte aligned padding space count (`>= 0`) for `(preamble, dict_len)`
+/// so `(preamble + dict_len + pad + 1) % 64 == 0`.
+@inline(always)
+priv fn align_pad_spaces(preamble: u64, dict_len: u64) -> u64 {
+    let rem: u64 = (preamble + dict_len + 1u64) % NPY_ALIGN
+    if rem == 0u64 { 0u64 } else { NPY_ALIGN - rem }
+}
+
+/// Create a new `NpyWriter` with automatic NEP-1 version selection (`1.0`, `2.0`, or `3.0`).
+pub fn NpyWriter.new(
+    move dtype: DType,
+    move shape: Vec<u64>,
+    fortran_order: bool,
+) -> NpyWriter fails { NpyError } {
+    NpyWriter.new_with_version(move dtype, move shape, fortran_order, .None)?
+}
+
+/// Convenience: create an `NpyWriter` for a plain scalar `TypeStr` and slice `shape`.
+pub fn NpyWriter.plain(
+    type_str: TypeStr,
+    shape: [u64],
+    fortran_order: bool,
+) -> NpyWriter fails { NpyError } {
+    let sh: Vec<u64> = Vec.with_capacity<u64>(shape.len())
+    let i: u64 = 0u64
+    while i < shape.len() {
+        sh.push(shape[i])
+        i += 1u64
+    }
+    NpyWriter.new_with_version(.Plain(type_str), move sh, fortran_order, .None)?
+}
+
+/// Create a new `NpyWriter`, optionally forcing a specific NEP-1 `NpyVersion` (`1.0`, `2.0`, `3.0`).
+pub fn NpyWriter.new_with_version(
+    move dtype: DType,
+    move shape: Vec<u64>,
+    fortran_order: bool,
+    force_version: Option<NpyVersion>,
+) -> NpyWriter fails { NpyError } {
+    let item_bytes: u64 = dtype.item_bytes()?
+    let expected_elements: u64 = checked_shape_product(shape.view_of())?
+    let payload_bytes: u64 = checked_mul_u64(expected_elements, item_bytes)?
+
+    let dict: std.bytes.Bytes = build_header_dict(dtype, fortran_order, shape.view_of())
+    let dict_bytes: [u8] = dict.view_of()
+    let dict_len: u64 = dict_bytes.len()
+    let non_ascii: bool = has_non_ascii(dict_bytes)
+    if non_ascii {
+        std.bytes.validate_utf8(dict_bytes) catch {
+            std.Malformed { .. } => fail .InvalidHeaderEncoding { offset: 0u64 },
+        }
+    }
+
+    let v1_pad: u64 = align_pad_spaces(10u64, dict_len)
+    let v1_hdr_len: u64 = checked_add_u64(checked_add_u64(dict_len, v1_pad)?, 1u64)?
+
+    let version: NpyVersion = match force_version {
+        .Some(v) => {
+            if !v.is_supported() {
+                fail .UnsupportedVersion { major: v.major, minor: v.minor }
+            }
+            if non_ascii && !v.allows_utf8() {
+                fail .InvalidHeaderEncoding { offset: 0u64 }
+            }
+            if v.major == 1u8 && v1_hdr_len > std.u16.MAX.to_u64() {
+                fail .HeaderTooLarge { len: v1_hdr_len }
+            }
+            v
+        },
+        .None => {
+            if non_ascii {
+                NpyVersion.v3_0()
+            } else if v1_hdr_len > std.u16.MAX.to_u64() {
+                NpyVersion.v2_0()
+            } else {
+                NpyVersion.v1_0()
+            }
+        },
+    }
+
+    let preamble: u64 = version.preamble_len()
+    let pad: u64 = align_pad_spaces(preamble, dict_len)
+    let header_len: u64 = checked_add_u64(checked_add_u64(dict_len, pad)?, 1u64)?
+    if version.major == 1u8 && header_len > std.u16.MAX.to_u64() {
+        fail .HeaderTooLarge { len: header_len }
+    }
+    if header_len > std.u32.MAX.to_u64() {
+        fail .HeaderTooLarge { len: header_len }
+    }
+
+    let data_offset: u64 = checked_add_u64(preamble, header_len)?
+    let total_cap: u64 = checked_add_u64(data_offset, payload_bytes)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_cap)
+
+    // Write magic + version + header_len + dict + 0x20 padding + '\n'
+    buf.push_bytes(NPY_MAGIC)
+    buf.push_byte(version.major)
+    buf.push_byte(version.minor)
+    if version.major == 1u8 {
+        buf.push_u16_le(header_len.to_u16())
+    } else {
+        buf.push_u32_le(header_len.to_u32())
+    }
+    buf.push_bytes(dict_bytes)
+    let p: u64 = 0u64
+    while p < pad {
+        buf.push_byte(32u8) // ' '
+        p += 1u64
+    }
+    buf.push_byte(10u8) // '\n'
+
+    NpyWriter {
+        buf,
+        dtype: move dtype,
+        fortran_order,
+        shape: move shape,
+        expected_elements,
+        written_elements: 0u64,
+        item_bytes,
+        version,
+        data_offset,
+    }
+}
+
+/// Selected NEP-1 version (`1.0`, `2.0`, or `3.0`).
+@inline(always)
+pub fn NpyWriter.version(w: NpyWriter) -> NpyVersion { w.version }
+
+/// Byte offset where array data begins (always divisible by `64`).
+@inline(always)
+pub fn NpyWriter.data_offset(w: NpyWriter) -> u64 { w.data_offset }
+
+/// Total expected element count (`product(shape)`).
+@inline(always)
+pub fn NpyWriter.expected_elements(w: NpyWriter) -> u64 { w.expected_elements }
+
+/// Number of elements written so far.
+@inline(always)
+pub fn NpyWriter.written_elements(w: NpyWriter) -> u64 { w.written_elements }
+
+/// Wire byte width per element.
+@inline(always)
+pub fn NpyWriter.item_bytes(w: NpyWriter) -> u64 { w.item_bytes }
+
+priv fn NpyWriter.expect_plain(w: NpyWriter, kind: TypeChar, size_bytes: u64) -> TypeStr fails { NpyError } {
+    match w.dtype {
+        .Plain(ts) => {
+            if ts.kind != kind || ts.size_bytes != size_bytes {
+                fail .DTypeMismatch
+            }
+            ts
+        },
+        .Record(_) => fail .DTypeMismatch,
+    }
+}
+
+priv fn NpyWriter.reserve_elems(mut w: NpyWriter, count: u64) fails { NpyError } {
+    let rem: u64 = w.expected_elements - w.written_elements
+    if count > rem {
+        fail .ElementCountMismatch {
+            expected: w.expected_elements,
+            written: w.written_elements + count,
+        }
+    }
+    w.written_elements += count
+}
+
+// ---------------------------------------------------------------------------
+// Scalar Typed Write Methods
+// ---------------------------------------------------------------------------
+
+pub fn NpyWriter.write_f32(mut w: NpyWriter, v: f32) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Float, 4u64)?
+    w.reserve_elems(1u64)?
+    push_f32_end(mut w.buf, v, ts.is_big_endian())
+}
+
+pub fn NpyWriter.write_f32_slice(mut w: NpyWriter, vals: [f32]) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Float, 4u64)?
+    w.reserve_elems(vals.len())?
+    let be: bool = ts.is_big_endian()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_f32_end(mut w.buf, vals[i], be)
+        i += 1u64
+    }
+}
+
+pub fn NpyWriter.write_f64(mut w: NpyWriter, v: f64) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Float, 8u64)?
+    w.reserve_elems(1u64)?
+    push_f64_end(mut w.buf, v, ts.is_big_endian())
+}
+
+pub fn NpyWriter.write_f64_slice(mut w: NpyWriter, vals: [f64]) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Float, 8u64)?
+    w.reserve_elems(vals.len())?
+    let be: bool = ts.is_big_endian()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_f64_end(mut w.buf, vals[i], be)
+        i += 1u64
+    }
+}
+
+pub fn NpyWriter.write_i8(mut w: NpyWriter, v: i8) fails { NpyError } {
+    let _ = w.expect_plain(.Int, 1u64)?
+    w.reserve_elems(1u64)?
+    w.buf.push_byte(v.to_u8())
+}
+
+pub fn NpyWriter.write_i8_slice(mut w: NpyWriter, vals: [i8]) fails { NpyError } {
+    let _ = w.expect_plain(.Int, 1u64)?
+    w.reserve_elems(vals.len())?
+    let i: u64 = 0u64
+    while i < vals.len() {
+        w.buf.push_byte(vals[i].to_u8())
+        i += 1u64
+    }
+}
+
+pub fn NpyWriter.write_i16(mut w: NpyWriter, v: i16) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Int, 2u64)?
+    w.reserve_elems(1u64)?
+    push_u16_end(mut w.buf, v.to_u16(), ts.is_big_endian())
+}
+
+pub fn NpyWriter.write_i16_slice(mut w: NpyWriter, vals: [i16]) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Int, 2u64)?
+    w.reserve_elems(vals.len())?
+    let be: bool = ts.is_big_endian()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u16_end(mut w.buf, vals[i].to_u16(), be)
+        i += 1u64
+    }
+}
+
+pub fn NpyWriter.write_i32(mut w: NpyWriter, v: i32) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Int, 4u64)?
+    w.reserve_elems(1u64)?
+    push_u32_end(mut w.buf, v.to_u32(), ts.is_big_endian())
+}
+
+pub fn NpyWriter.write_i32_slice(mut w: NpyWriter, vals: [i32]) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Int, 4u64)?
+    w.reserve_elems(vals.len())?
+    let be: bool = ts.is_big_endian()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u32_end(mut w.buf, vals[i].to_u32(), be)
+        i += 1u64
+    }
+}
+
+pub fn NpyWriter.write_i64(mut w: NpyWriter, v: i64) fails { NpyError } {
+    let ts: TypeStr = match w.dtype {
+        .Plain(t) => {
+            let ok: bool = (t.kind == .Int || t.kind == .Datetime || t.kind == .Timedelta) && t.size_bytes == 8u64
+            if !ok { fail .DTypeMismatch }
+            t
+        },
+        .Record(_) => fail .DTypeMismatch,
+    }
+    w.reserve_elems(1u64)?
+    push_u64_end(mut w.buf, v.to_u64(), ts.is_big_endian())
+}
+
+pub fn NpyWriter.write_i64_slice(mut w: NpyWriter, vals: [i64]) fails { NpyError } {
+    let ts: TypeStr = match w.dtype {
+        .Plain(t) => {
+            let ok: bool = (t.kind == .Int || t.kind == .Datetime || t.kind == .Timedelta) && t.size_bytes == 8u64
+            if !ok { fail .DTypeMismatch }
+            t
+        },
+        .Record(_) => fail .DTypeMismatch,
+    }
+    w.reserve_elems(vals.len())?
+    let be: bool = ts.is_big_endian()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u64_end(mut w.buf, vals[i].to_u64(), be)
+        i += 1u64
+    }
+}
+
+pub fn NpyWriter.write_u8(mut w: NpyWriter, v: u8) fails { NpyError } {
+    let _ = w.expect_plain(.Uint, 1u64)?
+    w.reserve_elems(1u64)?
+    w.buf.push_byte(v)
+}
+
+pub fn NpyWriter.write_u8_slice(mut w: NpyWriter, vals: [u8]) fails { NpyError } {
+    let _ = w.expect_plain(.Uint, 1u64)?
+    w.reserve_elems(vals.len())?
+    w.buf.push_bytes(vals)
+}
+
+pub fn NpyWriter.write_u16(mut w: NpyWriter, v: u16) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Uint, 2u64)?
+    w.reserve_elems(1u64)?
+    push_u16_end(mut w.buf, v, ts.is_big_endian())
+}
+
+pub fn NpyWriter.write_u16_slice(mut w: NpyWriter, vals: [u16]) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Uint, 2u64)?
+    w.reserve_elems(vals.len())?
+    let be: bool = ts.is_big_endian()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u16_end(mut w.buf, vals[i], be)
+        i += 1u64
+    }
+}
+
+pub fn NpyWriter.write_u32(mut w: NpyWriter, v: u32) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Uint, 4u64)?
+    w.reserve_elems(1u64)?
+    push_u32_end(mut w.buf, v, ts.is_big_endian())
+}
+
+pub fn NpyWriter.write_u32_slice(mut w: NpyWriter, vals: [u32]) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Uint, 4u64)?
+    w.reserve_elems(vals.len())?
+    let be: bool = ts.is_big_endian()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u32_end(mut w.buf, vals[i], be)
+        i += 1u64
+    }
+}
+
+pub fn NpyWriter.write_u64(mut w: NpyWriter, v: u64) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Uint, 8u64)?
+    w.reserve_elems(1u64)?
+    push_u64_end(mut w.buf, v, ts.is_big_endian())
+}
+
+pub fn NpyWriter.write_u64_slice(mut w: NpyWriter, vals: [u64]) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Uint, 8u64)?
+    w.reserve_elems(vals.len())?
+    let be: bool = ts.is_big_endian()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        push_u64_end(mut w.buf, vals[i], be)
+        i += 1u64
+    }
+}
+
+pub fn NpyWriter.write_bool(mut w: NpyWriter, v: bool) fails { NpyError } {
+    let _ = w.expect_plain(.Bool, 1u64)?
+    w.reserve_elems(1u64)?
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn NpyWriter.write_bool_slice(mut w: NpyWriter, vals: [bool]) fails { NpyError } {
+    let _ = w.expect_plain(.Bool, 1u64)?
+    w.reserve_elems(vals.len())?
+    let i: u64 = 0u64
+    while i < vals.len() {
+        w.buf.push_byte(if vals[i] { 1u8 } else { 0u8 })
+        i += 1u64
+    }
+}
+
+pub fn NpyWriter.write_c8(mut w: NpyWriter, re: f32, im: f32) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Complex, 8u64)?
+    w.reserve_elems(1u64)?
+    let be: bool = ts.is_big_endian()
+    push_f32_end(mut w.buf, re, be)
+    push_f32_end(mut w.buf, im, be)
+}
+
+pub fn NpyWriter.write_c16(mut w: NpyWriter, re: f64, im: f64) fails { NpyError } {
+    let ts: TypeStr = w.expect_plain(.Complex, 16u64)?
+    w.reserve_elems(1u64)?
+    let be: bool = ts.is_big_endian()
+    push_f64_end(mut w.buf, re, be)
+    push_f64_end(mut w.buf, im, be)
+}
+
+/// Write a fixed-width `|S<n>` byte string element, right-padding with `0x00` up to `size_bytes`.
+pub fn NpyWriter.write_byte_str(mut w: NpyWriter, s: [u8]) fails { NpyError } {
+    let ts: TypeStr = match w.dtype {
+        .Plain(t) => {
+            if t.kind != .Bytes && t.kind != .Void { fail .DTypeMismatch }
+            t
+        },
+        .Record(_) => fail .DTypeMismatch,
+    }
+    if s.len() > ts.size_bytes {
+        fail .InvalidRecordSize { expected: ts.size_bytes, actual: s.len() }
+    }
+    w.reserve_elems(1u64)?
+    w.buf.push_bytes(s)
+    let pad: u64 = ts.size_bytes - s.len()
+    let i: u64 = 0u64
+    while i < pad {
+        w.buf.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+/// Write a fixed-width `<U<n>` / `>U<n>` UCS-4 Unicode string element from code points,
+/// right-padding with `0u32` up to `code_units`.
+pub fn NpyWriter.write_unicode_codepoints(mut w: NpyWriter, cps: [u32]) fails { NpyError } {
+    let ts: TypeStr = match w.dtype {
+        .Plain(t) => {
+            if t.kind != .Unicode { fail .DTypeMismatch }
+            t
+        },
+        .Record(_) => fail .DTypeMismatch,
+    }
+    let units: u64 = ts.size_field()
+    if cps.len() > units {
+        fail .InvalidRecordSize { expected: units, actual: cps.len() }
+    }
+    let i: u64 = 0u64
+    while i < cps.len() {
+        if cps[i] >= 0x11_0000u32 {
+            fail .InvalidUnicodeCodePoint { offset: i * 4u64, value: cps[i] }
+        }
+        i += 1u64
+    }
+    w.reserve_elems(1u64)?
+    let be: bool = ts.is_big_endian()
+    let j: u64 = 0u64
+    while j < cps.len() {
+        push_u32_end(mut w.buf, cps[j], be)
+        j += 1u64
+    }
+    let pad: u64 = units - cps.len()
+    let k: u64 = 0u64
+    while k < pad {
+        push_u32_end(mut w.buf, 0u32, be)
+        k += 1u64
+    }
+}
+
+/// Write one packed raw record (must be exactly `w.item_bytes()` bytes) — ideal for structured records.
+pub fn NpyWriter.write_raw_record(mut w: NpyWriter, record_bytes: [u8]) fails { NpyError } {
+    if record_bytes.len() != w.item_bytes {
+        fail .InvalidRecordSize { expected: w.item_bytes, actual: record_bytes.len() }
+    }
+    w.reserve_elems(1u64)?
+    w.buf.push_bytes(record_bytes)
+}
+
+/// Write `count` packed raw elements (`raw.len() == count * w.item_bytes()`).
+pub fn NpyWriter.write_raw_records(mut w: NpyWriter, count: u64, raw: [u8]) fails { NpyError } {
+    let expected_bytes: u64 = checked_mul_u64(count, w.item_bytes)?
+    if raw.len() != expected_bytes {
+        fail .InvalidRecordSize { expected: expected_bytes, actual: raw.len() }
+    }
+    w.reserve_elems(count)?
+    w.buf.push_bytes(raw)
+}
+
+/// Finalize the `.npy` file, verifying exact element count written, and return owned bytes.
+pub fn NpyWriter.finish(move w: NpyWriter) -> Vec<u8> fails { NpyError } {
+    if w.written_elements != w.expected_elements {
+        fail .ElementCountMismatch {
+            expected: w.expected_elements,
+            written: w.written_elements,
+        }
+    }
+    w.buf.into_vec()
+}

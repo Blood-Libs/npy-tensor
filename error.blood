@@ -1,0 +1,297 @@
+/// Zero-allocation error taxonomy (`NpyError`), checked arithmetic, endian-aware
+/// numeric load/store helpers, decimal/Python-literal formatters, and trailing-NUL
+/// byte-string utilities shared across `npy_tensor`.
+///
+/// `NpyError` is `@derive(Copy, Eq, Show)` so parsers, `PlainNpyView`, and streaming
+/// typed iterators perform zero heap allocations on both success and failure paths.
+namespace npy_tensor
+
+/// Comprehensive zero-allocation error taxonomy for NumPy `.npy` (NEP-1 v1.0, v2.0,
+/// v3.0) decoding, dtype validation, indexing, and canonical encoding.
+@derive(Copy, Eq, Show)
+pub enum NpyError {
+    /// Leading 6 bytes did not match `\x93NUMPY` (`0x93 0x4E 0x55 0x4D 0x50 0x59`).
+    InvalidMagic { b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8 }
+    /// Format version is not one of `1.0`, `2.0`, or `3.0`.
+    UnsupportedVersion { major: u8, minor: u8 }
+    /// Input buffer ended before the required number of bytes were available.
+    Truncated { needed: u64, available: u64 }
+    /// Header bytes violated version encoding rules (ASCII for v1.0/v2.0, UTF-8 for v3.0).
+    InvalidHeaderEncoding { offset: u64 }
+    /// Header text did not form a valid Python literal dictionary.
+    MalformedHeader { offset: u64 }
+    /// Unexpected byte encountered while parsing header Python literal.
+    UnexpectedToken { offset: u64, found: u8 }
+    /// Python string literal inside header was unterminated or contained raw newline.
+    UnterminatedString { offset: u64 }
+    /// Invalid escape sequence inside Python string literal.
+    InvalidEscape { offset: u64 }
+    /// Header dictionary is missing the required `'descr'` key.
+    MissingDescr
+    /// Header dictionary is missing the required `'fortran_order'` key.
+    MissingFortranOrder
+    /// Header dictionary is missing the required `'shape'` key.
+    MissingShape
+    /// Header dictionary repeated one of the required keys.
+    DuplicateKey { offset: u64 }
+    /// Header dictionary contained an unknown/extra key outside `{descr, fortran_order, shape}`.
+    UnknownKey { offset: u64 }
+    /// Invalid or malformed NumPy `TypeStr` syntax.
+    InvalidTypeStr
+    /// Invalid endianness prefix byte in `TypeStr` (expected `<`, `>`, `|`, or `=`, or `|` forbidden for type).
+    InvalidEndianness { byte: u8 }
+    /// Unknown NumPy type character in `TypeStr`.
+    InvalidTypeChar { byte: u8 }
+    /// Byte/unit size field in `TypeStr` is illegal for the specified `TypeChar`.
+    InvalidTypeSize { size: u64 }
+    /// Unknown or malformed `[unit]` suffix on datetime/timedelta `TypeStr`.
+    InvalidTimeUnits
+    /// Datetime/timedelta missing `[unit]` or non-time `TypeStr` carrying `[unit]`.
+    MissingOrUnexpectedTimeUnits
+    /// Structured array field specification tuple/list was malformed.
+    InvalidFieldSpec { offset: u64 }
+    /// Shape dimension was non-integer, negative, or exceeded `u64.MAX`.
+    InvalidShapeValue { offset: u64 }
+    /// Array rank exceeded `PlainNpyView`'s stack-allocated fast-path maximum (`8`).
+    ShapeRankExceeded { rank: u64, max_rank: u64 }
+    /// Structured `DType.Record` passed to scalar-only `PlainNpyView.parse`.
+    NotPlainDType
+    /// Operation requires fixed-size elements, which pickled `|O` (`Object`) arrays lack.
+    UnsupportedObjectDType
+    /// Checked `u64` arithmetic overflow while computing item size, shape product, or byte offset.
+    IntegerOverflow
+    /// Available payload bytes are fewer than `element_count * item_bytes` (or length mismatch).
+    DataLengthMismatch { expected: u64, available: u64 }
+    /// Requested typed reader or writer method does not match the array's `DType` / `TypeStr`.
+    DTypeMismatch
+    /// Byte in `|b1` boolean array was neither `0x00` (`false`) nor `0x01` (`true`).
+    InvalidBoolByte { offset: u64, value: u8 }
+    /// UCS-4 code point in `<U<n>` / `>U<n>` string exceeded `0x10FFFF`.
+    InvalidUnicodeCodePoint { offset: u64, value: u32 }
+    /// Flat element index or field index was out of bounds.
+    IndexOutOfBounds { index: u64, limit: u64 }
+    /// Coordinate slice rank did not match array `ndim`.
+    CoordsRankMismatch { expected: u64, actual: u64 }
+    /// Coordinate along `axis` was `>= dim`.
+    CoordOutOfBounds { axis: u64, coord: u64, dim: u64 }
+    /// Serialized header exceeded maximum header length for the chosen `.npy` version.
+    HeaderTooLarge { len: u64 }
+    /// Writer `finish` called before/after the declared total number of elements were written.
+    ElementCountMismatch { expected: u64, written: u64 }
+    /// Raw record or byte-string slice length violated the dtype item width.
+    InvalidRecordSize { expected: u64, actual: u64 }
+    /// Structured dtype nesting depth exceeded the safety limit (`32`).
+    NestingDepthExceeded { depth: u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic helpers
+// ---------------------------------------------------------------------------
+
+/// Checked `a + b` returning `NpyError.IntegerOverflow` on overflow.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { NpyError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Checked `a * b` returning `NpyError.IntegerOverflow` on overflow.
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { NpyError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Compute the checked product of all dimensions in `shape` (`[]` -> `1` for 0-D scalars).
+///
+/// Matches NumPy semantics when a dimension is `0`: if any axis has length `0`, the
+/// total element count is `0` (still checking earlier/remaining axes cannot overflow
+/// before encountering `0` unless guarded — here we track whether a zero axis exists
+/// so `[0, 1000000000000, 1000000000000]` safely yields `0` while non-zero overflows
+/// always fail cleanly).
+pub fn checked_shape_product(shape: [u64]) -> u64 fails { NpyError } {
+    let i: u64 = 0u64
+    let n: u64 = shape.len()
+    while i < n {
+        if shape[i] == 0u64 {
+            return 0u64
+        }
+        i += 1u64
+    }
+    let prod: u64 = 1u64
+    let j: u64 = 0u64
+    while j < n {
+        prod = checked_mul_u64(prod, shape[j])?
+        j += 1u64
+    }
+    prod
+}
+
+// ---------------------------------------------------------------------------
+// Endian-aware numeric load & push helpers (zero-alloc)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn load_u16_end(buf: [u8], at: u64, big_endian: bool) -> u16 {
+    if big_endian {
+        std.bytes.load_u16_be(buf, at)
+    } else {
+        std.bytes.load_u16_le(buf, at)
+    }
+}
+
+@inline(always)
+pub fn load_u32_end(buf: [u8], at: u64, big_endian: bool) -> u32 {
+    if big_endian {
+        std.bytes.load_u32_be(buf, at)
+    } else {
+        std.bytes.load_u32_le(buf, at)
+    }
+}
+
+@inline(always)
+pub fn load_u64_end(buf: [u8], at: u64, big_endian: bool) -> u64 {
+    if big_endian {
+        std.bytes.load_u64_be(buf, at)
+    } else {
+        std.bytes.load_u64_le(buf, at)
+    }
+}
+
+@inline(always)
+pub fn load_i16_end(buf: [u8], at: u64, big_endian: bool) -> i16 {
+    load_u16_end(buf, at, big_endian).to_i16()
+}
+
+@inline(always)
+pub fn load_i32_end(buf: [u8], at: u64, big_endian: bool) -> i32 {
+    load_u32_end(buf, at, big_endian).to_i32()
+}
+
+@inline(always)
+pub fn load_i64_end(buf: [u8], at: u64, big_endian: bool) -> i64 {
+    load_u64_end(buf, at, big_endian).to_i64()
+}
+
+@inline(always)
+pub fn load_f32_end(buf: [u8], at: u64, big_endian: bool) -> f32 {
+    std.f32.from_bits(load_u32_end(buf, at, big_endian))
+}
+
+@inline(always)
+pub fn load_f64_end(buf: [u8], at: u64, big_endian: bool) -> f64 {
+    std.f64.from_bits(load_u64_end(buf, at, big_endian))
+}
+
+@inline(always)
+pub fn push_u16_end(mut out: std.bytes.Bytes, v: u16, big_endian: bool) {
+    if big_endian {
+        out.push_u16_be(v)
+    } else {
+        out.push_u16_le(v)
+    }
+}
+
+@inline(always)
+pub fn push_u32_end(mut out: std.bytes.Bytes, v: u32, big_endian: bool) {
+    if big_endian {
+        out.push_u32_be(v)
+    } else {
+        out.push_u32_le(v)
+    }
+}
+
+@inline(always)
+pub fn push_u64_end(mut out: std.bytes.Bytes, v: u64, big_endian: bool) {
+    if big_endian {
+        out.push_u64_be(v)
+    } else {
+        out.push_u64_le(v)
+    }
+}
+
+@inline(always)
+pub fn push_f32_end(mut out: std.bytes.Bytes, v: f32, big_endian: bool) {
+    push_u32_end(mut out, v.to_bits(), big_endian)
+}
+
+@inline(always)
+pub fn push_f64_end(mut out: std.bytes.Bytes, v: f64, big_endian: bool) {
+    push_u64_end(mut out, v.to_bits(), big_endian)
+}
+
+// ---------------------------------------------------------------------------
+// Formatting & byte-slice helpers
+// ---------------------------------------------------------------------------
+
+/// Append unsigned decimal ASCII representation of `v` into `out` without extra allocations.
+pub fn push_u64_decimal(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur: u64 = v
+    while cur > 0u64 {
+        digits[len] = (48u64 + (cur % 10u64)).to_u8()
+        cur = cur / 10u64
+        len += 1u64
+    }
+    let k: u64 = len
+    while k > 0u64 {
+        k -= 1u64
+        out.push_byte(digits[k])
+    }
+}
+
+/// Append a single-quoted Python string literal for `s`, escaping `\`, `'`, `\r`, `\n`, and `\0`
+/// while preserving valid UTF-8 bytes verbatim (matching `npyz`'s `PyUtf8StringLiteral`).
+pub fn push_py_string_literal(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte(39u8) // '\''
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s[i]
+        if b == 92u8 { // '\\'
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 39u8 { // '\''
+            out.push_byte(92u8)
+            out.push_byte(39u8)
+        } else if b == 13u8 { // '\r'
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 10u8 { // '\n'
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 0u8 { // '\0'
+            out.push_byte(92u8)
+            out.push_byte(120u8) // 'x'
+            out.push_byte(48u8)  // '0'
+            out.push_byte(48u8)  // '0'
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(39u8) // '\''
+}
+
+/// Strip trailing `0x00` NUL padding bytes from a NumPy `|S<n>` fixed-width byte string
+/// without allocating (interior NUL bytes are preserved, matching NumPy/Python `bytes`).
+@inline(always)
+pub fn trim_trailing_nul(raw: [u8]) -> [u8] from { raw } {
+    let end: u64 = raw.len()
+    while end > 0u64 && raw[end - 1u64] == 0u8 {
+        end -= 1u64
+    }
+    raw[0u64..end]
+}

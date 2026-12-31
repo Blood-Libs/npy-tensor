@@ -1,0 +1,524 @@
+/// Unit tests for `TypeStr`, `DType`, `NpyVersion`, Python dict literal parsing,
+/// NEP-1 v1.0 / v2.0 / v3.0 headers, structured compound dtypes, strides, indexing,
+/// and strict error rejection.
+namespace npy_tensor
+
+priv fn make_raw_npy(major: u8, minor: u8, header_text: [u8], payload: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + header_text.len() + payload.len())
+    b.push_bytes(NPY_MAGIC)
+    b.push_byte(major)
+    b.push_byte(minor)
+    if major == 1u8 {
+        b.push_u16_le(header_text.len().to_u16())
+    } else {
+        b.push_u32_le(header_text.len().to_u32())
+    }
+    b.push_bytes(header_text)
+    b.push_bytes(payload)
+    b.into_vec()
+}
+
+test "typestr_parse_all_valid_variants_and_roundtrip" {
+    let cases: [str; 22] = [
+        "|b1", "<b1", ">b1",
+        "|i1", "<i2", ">i2", "<i4", ">i4", "<i8", ">i8",
+        "|u1", "<u2", ">u2", "<u4", ">u4", "<u8", ">u8",
+        "<f2", "<f4", ">f4", "<f8", ">f8",
+    ]
+    let i: u64 = 0u64
+    while i < 22u64 {
+        let ts: TypeStr = TypeStr.parse(cases[i])?
+        assert ts.to_string() == cases[i]
+        i += 1u64
+    }
+
+    let c8: TypeStr = TypeStr.parse("<c8")?
+    assert c8.kind == .Complex && c8.size_bytes == 8u64 && c8.to_string() == "<c8"
+
+    let c16: TypeStr = TypeStr.parse(">c16")?
+    assert c16.kind == .Complex && c16.size_bytes == 16u64 && c16.endian == .Big
+
+    let c32: TypeStr = TypeStr.parse("<c32")?
+    assert c32.size_bytes == 32u64
+
+    let f16: TypeStr = TypeStr.parse("=f4")?
+    assert f16.endian == .Native && !f16.is_big_endian() && f16.to_string() == "=f4"
+
+    let bs: TypeStr = TypeStr.parse("|S16")?
+    assert bs.kind == .Bytes && bs.size_bytes == 16u64 && bs.to_string() == "|S16"
+
+    // 'a' is NumPy alias for 'S'
+    let bs_alias: TypeStr = TypeStr.parse("|a12")?
+    assert bs_alias.kind == .Bytes && bs_alias.size_bytes == 12u64 && bs_alias.to_string() == "|S12"
+
+    let bs0: TypeStr = TypeStr.parse("|S0")?
+    assert bs0.size_bytes == 0u64
+
+    let us: TypeStr = TypeStr.parse("<U8")?
+    assert us.kind == .Unicode && us.size_field() == 8u64 && us.size_bytes == 32u64 && us.to_string() == "<U8"
+
+    let us_be: TypeStr = TypeStr.parse(">U0")?
+    assert us_be.size_field() == 0u64 && us_be.size_bytes == 0u64
+
+    let vd: TypeStr = TypeStr.parse("|V24")?
+    assert vd.kind == .Void && vd.size_bytes == 24u64 && vd.to_string() == "|V24"
+
+    let dt: TypeStr = TypeStr.parse("<M8[ns]")?
+    assert dt.kind == .Datetime && dt.size_bytes == 8u64 && dt.time_units == .Some(.Nanosecond)
+    assert dt.to_string() == "<M8[ns]"
+
+    let td: TypeStr = TypeStr.parse(">m8[us]")?
+    assert td.kind == .Timedelta && td.size_bytes == 8u64 && td.time_units == .Some(.Microsecond)
+    assert td.to_string() == ">m8[us]"
+
+    let obj: TypeStr = TypeStr.parse("|O")?
+    assert obj.uses_object() && obj.to_string() == "|O"
+    let obj_res: Result<u64, NpyError> = try { obj.item_bytes()? }
+    assert obj_res is .Err(.UnsupportedObjectDType)
+}
+
+test "typestr_all_time_units" {
+    let units: [str; 13] = [
+        "<M8[Y]", "<M8[M]", "<M8[W]", "<M8[D]", "<M8[h]", "<M8[m]", "<M8[s]",
+        ">m8[ms]", ">m8[us]", ">m8[ns]", ">m8[ps]", ">m8[fs]", ">m8[as]",
+    ]
+    let i: u64 = 0u64
+    while i < 13u64 {
+        let ts: TypeStr = TypeStr.parse(units[i])?
+        assert ts.to_string() == units[i]
+        i += 1u64
+    }
+}
+
+test "typestr_rejects_invalid_descriptors" {
+    let bad: [str; 19] = [
+        "", ">", ">i", "*i4", "<p4",
+        "|i4", "|f8", "|c8", "|U1", "|U0", "|M8[ns]",
+        ">i9", ">u3", ">f5", ">b4", ">c4", ">m4[us]",
+        "|O4", ">i8[us]",
+    ]
+    let i: u64 = 0u64
+    while i < 19u64 {
+        let res: Result<TypeStr, NpyError> = try { TypeStr.parse(bad[i])? }
+        assert res is .Err(_)
+        i += 1u64
+    }
+
+    // Missing units on datetime/timedelta & bad units & overflow
+    let bad2: [str; 7] = [
+        ">m8", "<M8", ">m8[", ">m8[us", ">m8[bus]",
+        ">i99999999999999999999999999",
+        "<U9223372036854775807",
+    ]
+    let j: u64 = 0u64
+    while j < 7u64 {
+        let res: Result<TypeStr, NpyError> = try { TypeStr.parse(bad2[j])? }
+        assert res is .Err(_)
+        j += 1u64
+    }
+}
+
+test "header_versions_v1_v2_v3_and_encoding_rules" {
+    // v1.0 valid ASCII
+    let raw1: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': '<f4', 'fortran_order': False, 'shape': (2,), }   \n",
+        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x80u8, 0x3Fu8],
+    )
+    let h1: NpyHeader = NpyHeader.parse(raw1.view_of())?
+    assert h1.version == NpyVersion.v1_0()
+    assert h1.element_count == 2u64
+    assert h1.data_len == 8u64
+
+    // v2.0 valid ASCII with u32 header_len
+    let raw2: Vec<u8> = make_raw_npy(
+        2u8,
+        0u8,
+        "{'descr': '>i4', 'fortran_order': True, 'shape': (1, 2), } \n",
+        [0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8],
+    )
+    let h2: NpyHeader = NpyHeader.parse(raw2.view_of())?
+    assert h2.version == NpyVersion.v2_0()
+    assert h2.fortran_order
+    assert h2.data_offset == 12u64 + 60u64
+
+    // v3.0 valid UTF-8 field name ("café")
+    let raw3: Vec<u8> = make_raw_npy(
+        3u8,
+        0u8,
+        "{'descr': [('café', '<i4')], 'fortran_order': False, 'shape': (1,), }\n",
+        [42u8, 0u8, 0u8, 0u8],
+    )
+    let h3: NpyHeader = NpyHeader.parse(raw3.view_of())?
+    assert h3.version == NpyVersion.v3_0()
+    assert h3.item_bytes()? == 4u64
+    assert h3.dtype.find_field_offset("café")? == .Some((0u64, 0u64))
+
+    // v1.0 rejects non-ASCII UTF-8 bytes in header
+    let bad_v1_utf8: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': [('café', '<i4')], 'fortran_order': False, 'shape': (0,), }\n",
+        [],
+    )
+    let r1: Result<NpyHeader, NpyError> = try { NpyHeader.parse(bad_v1_utf8.view_of())? }
+    assert r1 is .Err(.InvalidHeaderEncoding { .. })
+
+    // v2.0 also rejects non-ASCII bytes in header
+    let bad_v2_utf8: Vec<u8> = make_raw_npy(
+        2u8,
+        0u8,
+        "{'descr': [('café', '<i4')], 'fortran_order': False, 'shape': (0,), }\n",
+        [],
+    )
+    let r2: Result<NpyHeader, NpyError> = try { NpyHeader.parse(bad_v2_utf8.view_of())? }
+    assert r2 is .Err(.InvalidHeaderEncoding { .. })
+
+    // v3.0 rejects malformed UTF-8 byte sequence (0xFF)
+    let bad_hdr_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    bad_hdr_bytes.push_str("{'descr': [('")
+    bad_hdr_bytes.push_byte(0xFFu8)
+    bad_hdr_bytes.push_str("', '<i4')], 'fortran_order': False, 'shape': (0,), }\n")
+    let bad_v3_utf8: Vec<u8> = make_raw_npy(3u8, 0u8, bad_hdr_bytes.view_of(), [])
+    let r3: Result<NpyHeader, NpyError> = try { NpyHeader.parse(bad_v3_utf8.view_of())? }
+    assert r3 is .Err(.InvalidHeaderEncoding { .. })
+}
+
+test "header_python_dict_quotes_escapes_and_key_order" {
+    // Reversed key order, double quotes, extra whitespace/newlines, hex/unicode escapes
+    let hdr_txt: str = "\n  { \"shape\" : ( 2 , 3 , ) , \"fortran_order\" : True , \"descr\" : \"\\x3cf4\" } \t\n"
+    let payload: [u8; 24] = [0u8; 24]
+    let raw: Vec<u8> = make_raw_npy(1u8, 0u8, hdr_txt, payload)
+
+    let v: PlainNpyView = PlainNpyView.parse(raw.view_of())?
+    assert v.type_str == TypeStr.f32_le()
+    assert v.fortran_order
+    assert v.ndim == 2u8
+    assert v.shape[0u64] == 2u64 && v.shape[1u64] == 3u64
+    assert v.element_count == 6u64
+    assert v.data.len() == 24u64
+
+    // Python escape sequences inside structured field names (\\ \' \" \n \r \t \x41 \u00e9 \102)
+    let s_hdr: str = "{'descr': [('a\\'b\\\"\\\\\\n\\r\\t\\x41\\u00e9\\102', '|u1')], 'fortran_order': False, 'shape': (1,)}\n"
+    let s_raw: Vec<u8> = make_raw_npy(1u8, 0u8, s_hdr, [7u8])
+    let sh: NpyHeader = NpyHeader.parse(s_raw.view_of())?
+    let expected_name: str = "a'b\"\\\n\r\tAéB"
+    assert sh.dtype.find_field_offset(expected_name)? == .Some((0u64, 0u64))
+}
+
+test "header_shapes_0d_1d_multid_empty_and_high_rank" {
+    // 0-D scalar: shape ()
+    let r0: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': '<i4', 'fortran_order': False, 'shape': (), }\n",
+        [99u8, 0u8, 0u8, 0u8],
+    )
+    let v0: PlainNpyView = PlainNpyView.parse(r0.view_of())?
+    assert v0.ndim == 0u8
+    assert v0.element_count == 1u64
+    assert v0.index_flat([])? == 0u64
+    let it0: I32Iter = v0.i32_iter()?
+    assert it0.next() == .Some(99i32)
+    assert it0.next() == .None
+
+    // Empty (0, 5): 0 elements, 0 bytes payload
+    let re: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': '>f8', 'fortran_order': False, 'shape': (0, 5), }\n",
+        [],
+    )
+    let ve: PlainNpyView = PlainNpyView.parse(re.view_of())?
+    assert ve.ndim == 2u8 && ve.shape[0u64] == 0u64 && ve.shape[1u64] == 5u64
+    assert ve.element_count == 0u64 && ve.data.len() == 0u64
+
+    // High-rank 10-D tensor: supported by NpyHeader, rejected by PlainNpyView (rank > 8)
+    let r10: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': '|u1', 'fortran_order': False, 'shape': (1, 1, 1, 1, 1, 1, 1, 1, 1, 2), }\n",
+        [11u8, 22u8],
+    )
+    let h10: NpyHeader = NpyHeader.parse(r10.view_of())?
+    assert h10.ndim() == 10u64
+    assert h10.element_count == 2u64
+
+    let plain_res: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(r10.view_of())? }
+    assert plain_res is .Err(.ShapeRankExceeded { rank: 9u64, max_rank: 8u64 })
+}
+
+test "structured_compound_nested_and_subshape_dtypes" {
+    // Nested record + multi-D sub-shape + scalar fields
+    let descr_src: str = "[('id', '<u4'), ('pos', '<f4', (3,)), ('meta', [('flag', '|b1'), ('mat', '>i2', (2, 2))])]"
+    let dt: DType = DType.parse_descr(descr_src)?
+    // id: 4B, pos: 3*4 = 12B, meta: (1 + 2*2*2) = 9B => total = 25B
+    assert dt.item_bytes()? == 25u64
+    assert dt.field_offset(0u64)? == 0u64
+    assert dt.field_offset(1u64)? == 4u64
+    assert dt.field_offset(2u64)? == 16u64
+    assert dt.find_field_offset("pos")? == .Some((1u64, 4u64))
+    assert dt.find_field_offset("meta")? == .Some((2u64, 16u64))
+    assert dt.find_field_offset("missing")? == .None
+
+    // Canonical descr round-trip
+    let formatted: str = dt.to_descr_str()
+    let dt2: DType = DType.parse_descr(formatted)?
+    assert dt == dt2
+
+    // PlainNpyView cleanly rejects structured array with NotPlainDType
+    let raw: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': [('x', '<f4'), ('y', '<f4')], 'fortran_order': False, 'shape': (0,)}\n",
+        [],
+    )
+    let not_plain: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(raw.view_of())? }
+    assert not_plain is .Err(.NotPlainDType)
+}
+
+test "strides_and_index_flat_c_vs_fortran" {
+    let shape: [u64; 3] = [4u64, 3u64, 2u64]
+
+    let sc: Vec<u64> = compute_strides(shape, false)?
+    assert sc.len() == 3u64 && sc[0u64] == 6u64 && sc[1u64] == 2u64 && sc[2u64] == 1u64
+
+    let sf: Vec<u64> = compute_strides(shape, true)?
+    assert sf.len() == 3u64 && sf[0u64] == 1u64 && sf[1u64] == 4u64 && sf[2u64] == 12u64
+
+    // C-order: (2, 1, 1) -> 2*6 + 1*2 + 1*1 = 15
+    assert index_flat(shape, false, [2u64, 1u64, 1u64])? == 15u64
+    // Fortran-order: (2, 1, 1) -> 2*1 + 1*4 + 1*12 = 18
+    assert index_flat(shape, true, [2u64, 1u64, 1u64])? == 18u64
+
+    // Out-of-bounds coordinate rejected
+    let oob: Result<u64, NpyError> = try { index_flat(shape, false, [2u64, 3u64, 0u64])? }
+    assert oob is .Err(.CoordOutOfBounds { axis: 1u64, coord: 3u64, dim: 3u64 })
+
+    // Rank mismatch rejected
+    let rank_err: Result<u64, NpyError> = try { index_flat(shape, true, [1u64, 2u64])? }
+    assert rank_err is .Err(.CoordsRankMismatch { expected: 3u64, actual: 2u64 })
+
+    // PlainNpyView zero-alloc strides
+    let raw: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': '|u1', 'fortran_order': True, 'shape': (4, 3, 2), }\n",
+        [0u8; 24],
+    )
+    let v: PlainNpyView = PlainNpyView.parse(raw.view_of())?
+    let vs: [u64; 8] = v.strides()?
+    assert vs[0u64] == 1u64 && vs[1u64] == 4u64 && vs[2u64] == 12u64 && vs[3u64] == 0u64
+    assert v.index_flat([2u64, 1u64, 1u64])? == 18u64
+}
+
+test "header_rejects_malformed_magic_version_dict_overflow_and_truncation" {
+    // 1. Invalid magic
+    let bad_magic: [u8; 10] = [0x92u8, 0x4Eu8, 0x55u8, 0x4Du8, 0x50u8, 0x59u8, 1u8, 0u8, 0u8, 0u8]
+    let e_magic: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(bad_magic)? }
+    assert e_magic is .Err(.InvalidMagic { .. })
+
+    // 2. Unsupported versions (0.0, 1.1, 4.0)
+    let v11: [u8; 10] = [0x93u8, 0x4Eu8, 0x55u8, 0x4Du8, 0x50u8, 0x59u8, 1u8, 1u8, 0u8, 0u8]
+    let e_ver: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(v11)? }
+    assert e_ver is .Err(.UnsupportedVersion { major: 1u8, minor: 1u8 })
+
+    // 3. Missing key ('shape')
+    let miss_shape: Vec<u8> = make_raw_npy(1u8, 0u8, "{'descr': '<f4', 'fortran_order': False}\n", [])
+    let e_miss: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(miss_shape.view_of())? }
+    assert e_miss is .Err(.MissingShape)
+
+    // 4. Duplicate key
+    let dup_key: Vec<u8> = make_raw_npy(1u8, 0u8, "{'descr': '<f4', 'descr': '<f4', 'fortran_order': False, 'shape': ()}\n", [0u8; 4])
+    let e_dup: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(dup_key.view_of())? }
+    assert e_dup is .Err(.DuplicateKey { .. })
+
+    // 5. Extra unknown key
+    let extra_key: Vec<u8> = make_raw_npy(1u8, 0u8, "{'descr': '<f4', 'fortran_order': False, 'shape': (), 'extra': 1}\n", [0u8; 4])
+    let e_extra: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(extra_key.view_of())? }
+    assert e_extra is .Err(.UnknownKey { .. })
+
+    // 6. Parenthesized 1-element without comma `(10)` is NOT a Python tuple
+    let bad_tuple: Vec<u8> = make_raw_npy(1u8, 0u8, "{'descr': '|u1', 'fortran_order': False, 'shape': (10)}\n", [0u8; 10])
+    let e_tup: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(bad_tuple.view_of())? }
+    assert e_tup is .Err(.MalformedHeader { .. })
+
+    // 7. Negative shape dimension
+    let neg_shape: Vec<u8> = make_raw_npy(1u8, 0u8, "{'descr': '|u1', 'fortran_order': False, 'shape': (-1,)}\n", [])
+    let e_neg: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(neg_shape.view_of())? }
+    assert e_neg is .Err(.InvalidShapeValue { .. })
+
+    // 8. Shape product overflow
+    let ovf_shape: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': '<f8', 'fortran_order': False, 'shape': (4294967296, 4294967296)}\n",
+        [],
+    )
+    let e_ovf: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(ovf_shape.view_of())? }
+    assert e_ovf is .Err(.IntegerOverflow)
+
+    // 9. Truncated payload buffer
+    let trunc_data: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': '<f4', 'fortran_order': False, 'shape': (4,)}\n",
+        [0u8; 12], // needs 16 bytes
+    )
+    let e_trunc: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(trunc_data.view_of())? }
+    assert e_trunc is .Err(.DataLengthMismatch { expected: 16u64, available: 12u64 })
+
+    // 10. Trailing garbage after closing `}` in header
+    let junk: Vec<u8> = make_raw_npy(1u8, 0u8, "{'descr': '|u1', 'fortran_order': False, 'shape': (0,)} garbage\n", [])
+    let e_junk: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(junk.view_of())? }
+    assert e_junk is .Err(.UnexpectedToken { .. })
+
+    // 11. Lowercase `false` rejected for Python `False`
+    let bad_bool: Vec<u8> = make_raw_npy(1u8, 0u8, "{'descr': '|u1', 'fortran_order': false, 'shape': (0,)}\n", [])
+    let e_bool: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(bad_bool.view_of())? }
+    assert e_bool is .Err(.MalformedHeader { .. })
+}
+
+test "structured_field_spec_error_rejection_and_nesting_guard" {
+    let bad_descrs: [str; 6] = [
+        "['a', 123]",
+        "[('a',)]",
+        "[('a', '<i4', (2,), 'extra')]",
+        "[(1, '<i4')]",
+        "[('a', '<i4', 3)]",
+        "[('a', '<i4', (-2,))]",
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let res: Result<DType, NpyError> = try { DType.parse_descr(bad_descrs[i])? }
+        assert res is .Err(_)
+        i += 1u64
+    }
+
+    // Excessive nesting depth > 32 rejected cleanly without stack overflow
+    let deep: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let k: u64 = 0u64
+    while k < 40u64 {
+        deep.push_str("[('n', ")
+        k += 1u64
+    }
+    deep.push_str("'<i4'")
+    let m: u64 = 0u64
+    while m < 40u64 {
+        deep.push_str(")]")
+        m += 1u64
+    }
+    let e_deep: Result<DType, NpyError> = try { DType.parse_descr(deep.view_of())? }
+    assert e_deep is .Err(.NestingDepthExceeded { .. })
+}
+
+test "header_list_shape_and_single_element_list_accepted" {
+    let r0: Vec<u8> = make_raw_npy(1u8, 0u8, "{'descr': '|u1', 'fortran_order': False, 'shape': []}\n", [9u8])
+    let v0: PlainNpyView = PlainNpyView.parse(r0.view_of())?
+    assert v0.ndim == 0u8 && v0.element_count == 1u64
+
+    let r1: Vec<u8> = make_raw_npy(1u8, 0u8, "{'descr': '|u1', 'fortran_order': False, 'shape': [3]}\n", [1u8, 2u8, 3u8])
+    let v1: PlainNpyView = PlainNpyView.parse(r1.view_of())?
+    assert v1.ndim == 1u8 && v1.shape[0u64] == 3u64 && v1.element_count == 3u64
+
+    let r2: Vec<u8> = make_raw_npy(1u8, 0u8, "{'descr': '|u1', 'fortran_order': True, 'shape': [2, 2,]}\n", [1u8, 2u8, 3u8, 4u8])
+    let v2: PlainNpyView = PlainNpyView.parse(r2.view_of())?
+    assert v2.ndim == 2u8 && v2.fortran_order && v2.element_count == 4u64
+}
+
+test "header_u_prefix_unicode_escapes_and_line_continuation" {
+    let hdr_txt: str = "{u'descr': [('hi_\\U0001F680', u'<i4')], U'fortran_order': False, 'shape': (1,)}\n"
+    let raw: Vec<u8> = make_raw_npy(1u8, 0u8, hdr_txt, [5u8, 0u8, 0u8, 0u8])
+    let h: NpyHeader = NpyHeader.parse(raw.view_of())?
+    assert h.dtype.find_field_offset("hi_🚀")? == .Some((0u64, 0u64))
+
+    // Line continuation `\<LF>` inside string literal
+    let cont_hdr: str = "{'descr': '<f\\\n4', 'fortran_order': False, 'shape': (0,)}\n"
+    let rc: Vec<u8> = make_raw_npy(1u8, 0u8, cont_hdr, [])
+    let vc: PlainNpyView = PlainNpyView.parse(rc.view_of())?
+    assert vc.type_str == TypeStr.f32_le()
+}
+
+test "header_truncated_preamble_and_header_length" {
+    let empty: [u8; 0] = []
+    let e0: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(empty)? }
+    assert e0 is .Err(.Truncated { needed: 8u64, available: 0u64 })
+
+    let short_v1: [u8; 9] = [0x93u8, 0x4Eu8, 0x55u8, 0x4Du8, 0x50u8, 0x59u8, 1u8, 0u8, 16u8]
+    let e1: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(short_v1)? }
+    assert e1 is .Err(.Truncated { needed: 10u64, available: 9u64 })
+
+    let short_v2: [u8; 11] = [0x93u8, 0x4Eu8, 0x55u8, 0x4Du8, 0x50u8, 0x59u8, 2u8, 0u8, 16u8, 0u8, 0u8]
+    let e2: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(short_v2)? }
+    assert e2 is .Err(.Truncated { needed: 12u64, available: 11u64 })
+
+    // Declared header_len = 500, only 12 bytes in buffer
+    let short_hdr: [u8; 12] = [0x93u8, 0x4Eu8, 0x55u8, 0x4Du8, 0x50u8, 0x59u8, 1u8, 0u8, 0xF4u8, 0x01u8, 0x7Bu8, 0x7Du8]
+    let e3: Result<PlainNpyView, NpyError> = try { PlainNpyView.parse(short_hdr)? }
+    assert e3 is .Err(.Truncated { needed: 510u64, available: 12u64 })
+}
+
+test "header_parse_header_only_vs_parse_and_data_slice" {
+    let hdr_only: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': '<f8', 'fortran_order': False, 'shape': (10, 20), }\n",
+        [],
+    )
+    let h: NpyHeader = NpyHeader.parse_header_only(hdr_only.view_of())?
+    assert h.element_count == 200u64
+    assert h.data_len == 1600u64
+
+    let full_err: Result<NpyHeader, NpyError> = try { NpyHeader.parse(hdr_only.view_of())? }
+    assert full_err is .Err(.DataLengthMismatch { expected: 1600u64, available: 0u64 })
+
+    let slice_err: Result<[u8], NpyError> = try { h.data_slice(hdr_only.view_of())? }
+    assert slice_err is .Err(.DataLengthMismatch { expected: 1600u64, available: 0u64 })
+}
+
+test "header_object_dtype_metadata_only" {
+    let raw: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': '|O', 'fortran_order': False, 'shape': (3, 4), }\n",
+        [0x80u8, 0x04u8, 0x2Eu8],
+    )
+    let h: NpyHeader = NpyHeader.parse(raw.view_of())?
+    assert h.dtype.uses_object()
+    assert h.element_count == 12u64
+    assert h.data_len == 3u64
+    let ib_err: Result<u64, NpyError> = try { h.item_bytes()? }
+    assert ib_err is .Err(.UnsupportedObjectDType)
+
+    let pv: PlainNpyView = PlainNpyView.parse(raw.view_of())?
+    assert pv.type_str.uses_object() && pv.data.len() == 3u64
+}
+
+test "header_byte_strides_c_fortran_and_zero_dim" {
+    let rc: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': '<f4', 'fortran_order': False, 'shape': (4, 3, 2), }\n",
+        [0u8; 96],
+    )
+    let hc: NpyHeader = NpyHeader.parse(rc.view_of())?
+    let bsc: Vec<u64> = hc.byte_strides()?
+    assert bsc.len() == 3u64 && bsc[0u64] == 24u64 && bsc[1u64] == 8u64 && bsc[2u64] == 4u64
+
+    let rf: Vec<u8> = make_raw_npy(
+        1u8,
+        0u8,
+        "{'descr': '<f4', 'fortran_order': True, 'shape': (4, 3, 2), }\n",
+        [0u8; 96],
+    )
+    let hf: NpyHeader = NpyHeader.parse(rf.view_of())?
+    let bsf: Vec<u64> = hf.byte_strides()?
+    assert bsf.len() == 3u64 && bsf[0u64] == 4u64 && bsf[1u64] == 16u64 && bsf[2u64] == 48u64
+
+    // Empty axis (2, 0, 4) -> C-strides [0, 4, 1], F-strides [1, 2, 0]
+    let zc: Vec<u64> = compute_strides([2u64, 0u64, 4u64], false)?
+    assert zc[0u64] == 0u64 && zc[1u64] == 4u64 && zc[2u64] == 1u64
+    let zf: Vec<u64> = compute_strides([2u64, 0u64, 4u64], true)?
+    assert zf[0u64] == 1u64 && zf[1u64] == 2u64 && zf[2u64] == 0u64
+}

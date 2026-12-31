@@ -1,0 +1,756 @@
+/// NumPy Array Interface `TypeStr` and structured `DType` descriptor types,
+/// zero-allocation parser, checked byte-size calculation, and canonical header
+/// formatter (NEP-1 / `npyz 0.9.1` parity).
+namespace npy_tensor
+
+// ---------------------------------------------------------------------------
+// Endianness
+// ---------------------------------------------------------------------------
+
+/// Byte-order prefix character of a NumPy `TypeStr` (`<`, `>`, `|`, or `=`).
+@derive(Copy, Eq, Show)
+pub enum Endianness {
+    /// Little-endian (`'<'`).
+    Little
+    /// Big-endian (`'>'`).
+    Big
+    /// Not applicable / irrelevant (`'|'`), e.g. 1-byte scalars, `|S<n>`, `|V<n>`, `|O`.
+    NotApplicable
+    /// Host native endianness (`'='`); treated as little-endian on all Blood targets.
+    Native
+}
+
+/// Parse an ASCII endianness prefix byte (`<`, `>`, `|`, `=`).
+@inline(always)
+pub fn Endianness.from_byte(b: u8) -> Option<Endianness> {
+    match b {
+        60u8 => .Some(.Little),        // '<'
+        62u8 => .Some(.Big),           // '>'
+        124u8 => .Some(.NotApplicable), // '|'
+        61u8 => .Some(.Native),        // '='
+        _ => .None,
+    }
+}
+
+/// Return the canonical ASCII byte for `e`.
+@inline(always)
+pub fn Endianness.to_byte(e: Endianness) -> u8 {
+    match e {
+        .Little => 60u8,
+        .Big => 62u8,
+        .NotApplicable => 124u8,
+        .Native => 61u8,
+    }
+}
+
+/// True if multi-byte values with endianness `e` are stored big-endian.
+/// (`Native` resolves to little-endian on x86_64, ARM64, and `wasm32-unknown-unknown`.)
+@inline(always)
+pub fn Endianness.is_big(e: Endianness) -> bool {
+    match e {
+        .Big => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TypeChar
+// ---------------------------------------------------------------------------
+
+/// Second character of a NumPy `TypeStr`, identifying the scalar element category.
+@derive(Copy, Eq, Show)
+pub enum TypeChar {
+    /// `'b'`: Boolean (`size == 1`, wire values `0x00` / `0x01`).
+    Bool
+    /// `'i'`: Signed two's-complement integer (`size` in `{1, 2, 4, 8}`).
+    Int
+    /// `'u'`: Unsigned integer (`size` in `{1, 2, 4, 8}`).
+    Uint
+    /// `'f'`: IEEE-754 floating point (`size` in `{2, 4, 8, 16}`).
+    Float
+    /// `'c'`: Complex floating point (`(re, im)`, total `size` in `{8, 16, 32}`).
+    Complex
+    /// `'S'` (or alias `'a'`): Fixed-width NUL-padded byte string (`size` bytes).
+    Bytes
+    /// `'U'`: Fixed-width UCS-4 Unicode string (`size` 32-bit code points = `size * 4` bytes).
+    Unicode
+    /// `'V'`: Raw unstructured void byte blob (`size` bytes).
+    Void
+    /// `'M'`: NumPy `datetime64` (`size == 8`, requires `[unit]`).
+    Datetime
+    /// `'m'`: NumPy `timedelta64` (`size == 8`, requires `[unit]`).
+    Timedelta
+    /// `'O'`: Pickled Python object (variable-size; no numeric size field).
+    Object
+}
+
+/// Parse a NumPy type character byte. Accepts `'a'` as alias for `'S'` (`Bytes`).
+@inline(always)
+pub fn TypeChar.from_byte(b: u8) -> Option<TypeChar> {
+    match b {
+        98u8 => .Some(.Bool),       // 'b'
+        105u8 => .Some(.Int),       // 'i'
+        117u8 => .Some(.Uint),      // 'u'
+        102u8 => .Some(.Float),     // 'f'
+        99u8 => .Some(.Complex),    // 'c'
+        83u8 | 97u8 => .Some(.Bytes), // 'S' | 'a'
+        85u8 => .Some(.Unicode),    // 'U'
+        86u8 => .Some(.Void),       // 'V'
+        77u8 => .Some(.Datetime),   // 'M'
+        109u8 => .Some(.Timedelta), // 'm'
+        79u8 => .Some(.Object),     // 'O'
+        _ => .None,
+    }
+}
+
+/// Canonical ASCII byte for `k` (maps `Bytes` to `'S'`).
+@inline(always)
+pub fn TypeChar.to_byte(k: TypeChar) -> u8 {
+    match k {
+        .Bool => 98u8,
+        .Int => 105u8,
+        .Uint => 117u8,
+        .Float => 102u8,
+        .Complex => 99u8,
+        .Bytes => 83u8,
+        .Unicode => 85u8,
+        .Void => 86u8,
+        .Datetime => 77u8,
+        .Timedelta => 109u8,
+        .Object => 79u8,
+    }
+}
+
+/// True if `k` requires a `[unit]` suffix (`Datetime` `'M'` and `Timedelta` `'m'`).
+@inline(always)
+pub fn TypeChar.has_time_units(k: TypeChar) -> bool {
+    match k {
+        .Datetime | .Timedelta => true,
+        _ => false,
+    }
+}
+
+/// True if `Endianness.NotApplicable` (`'|'`) is illegal for `(k, size_field)`.
+@inline(always)
+pub fn TypeChar.requires_endianness(k: TypeChar, size_field: u64) -> bool {
+    match k {
+        .Bool | .Int | .Uint | .Float | .Complex | .Datetime | .Timedelta => size_field != 1u64,
+        .Unicode => true,
+        .Bytes | .Void | .Object => false,
+    }
+}
+
+/// True if `size_field` is a legal NumPy descriptor size for `k`.
+@inline(always)
+pub fn TypeChar.is_valid_size(k: TypeChar, size_field: u64) -> bool {
+    match k {
+        .Bool => size_field == 1u64,
+        .Int | .Uint => size_field == 1u64 || size_field == 2u64 || size_field == 4u64 || size_field == 8u64,
+        .Float => size_field == 2u64 || size_field == 4u64 || size_field == 8u64 || size_field == 16u64,
+        .Complex => size_field == 8u64 || size_field == 16u64 || size_field == 32u64,
+        .Datetime | .Timedelta => size_field == 8u64,
+        .Bytes | .Unicode | .Void => true,
+        .Object => size_field == 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TimeUnits (for `M8[unit]` and `m8[unit]`)
+// ---------------------------------------------------------------------------
+
+/// Units for NumPy `datetime64` (`'M'`) and `timedelta64` (`'m'`) descriptors.
+@derive(Copy, Eq, Show)
+pub enum TimeUnits {
+    /// `"Y"`
+    Year
+    /// `"M"`
+    Month
+    /// `"W"`
+    Week
+    /// `"D"`
+    Day
+    /// `"h"`
+    Hour
+    /// `"m"`
+    Minute
+    /// `"s"`
+    Second
+    /// `"ms"`
+    Millisecond
+    /// `"us"`
+    Microsecond
+    /// `"ns"`
+    Nanosecond
+    /// `"ps"`
+    Picosecond
+    /// `"fs"`
+    Femtosecond
+    /// `"as"`
+    Attosecond
+}
+
+/// Parse time unit identifier bytes (without enclosing `[` and `]`) in zero allocations.
+pub fn TimeUnits.parse(raw: [u8]) -> Option<TimeUnits> {
+    let n: u64 = raw.len()
+    if n == 1u64 {
+        match raw[0u64] {
+            89u8 => .Some(.Year),    // 'Y'
+            77u8 => .Some(.Month),   // 'M'
+            87u8 => .Some(.Week),    // 'W'
+            68u8 => .Some(.Day),     // 'D'
+            104u8 => .Some(.Hour),   // 'h'
+            109u8 => .Some(.Minute), // 'm'
+            115u8 => .Some(.Second), // 's'
+            _ => .None,
+        }
+    } else if n == 2u64 && raw[1u64] == 115u8 { // second byte 's'
+        match raw[0u64] {
+            109u8 => .Some(.Millisecond), // "ms"
+            117u8 => .Some(.Microsecond), // "us"
+            110u8 => .Some(.Nanosecond),  // "ns"
+            112u8 => .Some(.Picosecond),  // "ps"
+            102u8 => .Some(.Femtosecond), // "fs"
+            97u8 => .Some(.Attosecond),   // "as"
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+/// Write canonical unit string (without brackets) into `out`.
+pub fn TimeUnits.write_into(u: TimeUnits, mut out: std.bytes.Bytes) {
+    match u {
+        .Year => out.push_byte(89u8),
+        .Month => out.push_byte(77u8),
+        .Week => out.push_byte(87u8),
+        .Day => out.push_byte(68u8),
+        .Hour => out.push_byte(104u8),
+        .Minute => out.push_byte(109u8),
+        .Second => out.push_byte(115u8),
+        .Millisecond => { out.push_byte(109u8); out.push_byte(115u8) },
+        .Microsecond => { out.push_byte(117u8); out.push_byte(115u8) },
+        .Nanosecond => { out.push_byte(110u8); out.push_byte(115u8) },
+        .Picosecond => { out.push_byte(112u8); out.push_byte(115u8) },
+        .Femtosecond => { out.push_byte(102u8); out.push_byte(115u8) },
+        .Attosecond => { out.push_byte(97u8); out.push_byte(115u8) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TypeStr (`@derive(Copy)` scalar NumPy descriptor)
+// ---------------------------------------------------------------------------
+
+/// Parsed NumPy Array Interface scalar descriptor (e.g. `<f4`, `>f8`, `|u1`, `<U8`, `<M8[ns]`).
+///
+/// `size_bytes` stores the exact wire byte width of one element (for `Unicode` `'U'`,
+/// `size_bytes = code_units * 4`, checked against `u64` overflow; for `Object` `'O'`,
+/// `size_bytes = 0`). Use `size_field()` to recover the descriptor's numeric suffix.
+@derive(Copy, Eq, Show)
+pub struct TypeStr {
+    pub endian: Endianness
+    pub kind: TypeChar
+    pub size_bytes: u64
+    pub time_units: Option<TimeUnits>
+}
+
+/// Construct and validate a `TypeStr` from its raw components (`size_field` is the numeric
+/// suffix from the descriptor, i.e. code units for `Unicode` and bytes for all other types).
+pub fn TypeStr.new(
+    endian: Endianness,
+    kind: TypeChar,
+    size_field: u64,
+    time_units: Option<TimeUnits>,
+) -> TypeStr fails { NpyError } {
+    if kind.requires_endianness(size_field) && endian == .NotApplicable {
+        fail .InvalidEndianness { byte: endian.to_byte() }
+    }
+    if !kind.is_valid_size(size_field) {
+        fail .InvalidTypeSize { size: size_field }
+    }
+    let has_u: bool = match time_units {
+        .Some(_) => true,
+        .None => false,
+    }
+    if kind.has_time_units() != has_u {
+        fail .MissingOrUnexpectedTimeUnits
+    }
+    let size_bytes: u64 = match kind {
+        .Unicode => checked_mul_u64(size_field, 4u64)?,
+        .Object => 0u64,
+        _ => size_field,
+    }
+    TypeStr { endian, kind, size_bytes, time_units }
+}
+
+/// Parse a NumPy `TypeStr` directly from bytes (e.g. `"<f4"`, `">m8[us]"`, `"|S16"`, `"|O"`)
+/// with zero heap allocations.
+pub fn TypeStr.parse(raw: [u8]) -> TypeStr fails { NpyError } {
+    let n: u64 = raw.len()
+    if n < 2u64 {
+        fail .InvalidTypeStr
+    }
+    let endian: Endianness = match Endianness.from_byte(raw[0u64]) {
+        .Some(e) => e,
+        .None => fail .InvalidEndianness { byte: raw[0u64] },
+    }
+    let kind: TypeChar = match TypeChar.from_byte(raw[1u64]) {
+        .Some(k) => k,
+        .None => fail .InvalidTypeChar { byte: raw[1u64] },
+    }
+
+    let pos: u64 = 2u64
+    let digit_start: u64 = pos
+    let size_field: u64 = 0u64
+    while pos < n && raw[pos] >= 48u8 && raw[pos] <= 57u8 {
+        let d: u64 = (raw[pos] - 48u8).to_u64()
+        size_field = checked_mul_u64(size_field, 10u64)?
+        size_field = checked_add_u64(size_field, d)?
+        pos += 1u64
+    }
+    let has_digits: bool = pos > digit_start
+
+    match kind {
+        .Object => {
+            if has_digits {
+                fail .InvalidTypeStr
+            }
+        },
+        _ => {
+            if !has_digits {
+                fail .InvalidTypeStr
+            }
+        },
+    }
+
+    let time_units: Option<TimeUnits> = if pos == n {
+        .None
+    } else {
+        if raw[pos] != 91u8 || raw[n - 1u64] != 93u8 || n - pos < 3u64 {
+            fail .InvalidTimeUnits
+        }
+        let unit_slice: [u8] = raw[pos + 1u64..n - 1u64]
+        match TimeUnits.parse(unit_slice) {
+            .Some(u) => .Some(u),
+            .None => fail .InvalidTimeUnits,
+        }
+    }
+
+    TypeStr.new(endian, kind, size_field, time_units)?
+}
+
+/// Numeric suffix as written in the `.npy` header (`size_bytes / 4` for `Unicode`, `0` for `Object`).
+@inline(always)
+pub fn TypeStr.size_field(ts: TypeStr) -> u64 {
+    match ts.kind {
+        .Unicode => ts.size_bytes / 4u64,
+        .Object => 0u64,
+        _ => ts.size_bytes,
+    }
+}
+
+/// Fixed wire byte width per element. Fails with `UnsupportedObjectDType` on `|O`.
+@inline(always)
+pub fn TypeStr.item_bytes(ts: TypeStr) -> u64 fails { NpyError } {
+    if ts.kind == .Object {
+        fail .UnsupportedObjectDType
+    }
+    ts.size_bytes
+}
+
+/// True if this `TypeStr` is `|O` (pickled Python object).
+@inline(always)
+pub fn TypeStr.uses_object(ts: TypeStr) -> bool {
+    ts.kind == .Object
+}
+
+/// True if multi-byte scalar values are big-endian.
+@inline(always)
+pub fn TypeStr.is_big_endian(ts: TypeStr) -> bool {
+    ts.endian.is_big()
+}
+
+/// Append canonical NumPy `TypeStr` representation (e.g. `<f4`, `>m8[ns]`, `|O`) to `out`.
+pub fn TypeStr.write_into(ts: TypeStr, mut out: std.bytes.Bytes) {
+    out.push_byte(ts.endian.to_byte())
+    out.push_byte(ts.kind.to_byte())
+    if ts.kind != .Object {
+        push_u64_decimal(mut out, ts.size_field())
+    }
+    if ts.time_units is .Some(u) {
+        out.push_byte(91u8) // '['
+        u.write_into(mut out)
+        out.push_byte(93u8) // ']'
+    }
+}
+
+/// Format `ts` as an owned canonical `str` (e.g. `"<f4"`).
+pub fn TypeStr.to_string(ts: TypeStr) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    ts.write_into(mut b)
+    b.into_str_lossy()
+}
+
+// Ergonomic scalar TypeStr constructors
+@inline(always)
+pub fn TypeStr.bool_type() -> TypeStr {
+    TypeStr { endian: .NotApplicable, kind: .Bool, size_bytes: 1u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.i8() -> TypeStr {
+    TypeStr { endian: .NotApplicable, kind: .Int, size_bytes: 1u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.i16_le() -> TypeStr {
+    TypeStr { endian: .Little, kind: .Int, size_bytes: 2u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.i16_be() -> TypeStr {
+    TypeStr { endian: .Big, kind: .Int, size_bytes: 2u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.i32_le() -> TypeStr {
+    TypeStr { endian: .Little, kind: .Int, size_bytes: 4u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.i32_be() -> TypeStr {
+    TypeStr { endian: .Big, kind: .Int, size_bytes: 4u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.i64_le() -> TypeStr {
+    TypeStr { endian: .Little, kind: .Int, size_bytes: 8u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.i64_be() -> TypeStr {
+    TypeStr { endian: .Big, kind: .Int, size_bytes: 8u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.u8() -> TypeStr {
+    TypeStr { endian: .NotApplicable, kind: .Uint, size_bytes: 1u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.u16_le() -> TypeStr {
+    TypeStr { endian: .Little, kind: .Uint, size_bytes: 2u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.u16_be() -> TypeStr {
+    TypeStr { endian: .Big, kind: .Uint, size_bytes: 2u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.u32_le() -> TypeStr {
+    TypeStr { endian: .Little, kind: .Uint, size_bytes: 4u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.u32_be() -> TypeStr {
+    TypeStr { endian: .Big, kind: .Uint, size_bytes: 4u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.u64_le() -> TypeStr {
+    TypeStr { endian: .Little, kind: .Uint, size_bytes: 8u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.u64_be() -> TypeStr {
+    TypeStr { endian: .Big, kind: .Uint, size_bytes: 8u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.f32_le() -> TypeStr {
+    TypeStr { endian: .Little, kind: .Float, size_bytes: 4u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.f32_be() -> TypeStr {
+    TypeStr { endian: .Big, kind: .Float, size_bytes: 4u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.f64_le() -> TypeStr {
+    TypeStr { endian: .Little, kind: .Float, size_bytes: 8u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.f64_be() -> TypeStr {
+    TypeStr { endian: .Big, kind: .Float, size_bytes: 8u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.c8_le() -> TypeStr {
+    TypeStr { endian: .Little, kind: .Complex, size_bytes: 8u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.c8_be() -> TypeStr {
+    TypeStr { endian: .Big, kind: .Complex, size_bytes: 8u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.c16_le() -> TypeStr {
+    TypeStr { endian: .Little, kind: .Complex, size_bytes: 16u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.c16_be() -> TypeStr {
+    TypeStr { endian: .Big, kind: .Complex, size_bytes: 16u64, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.bytes(len: u64) -> TypeStr {
+    TypeStr { endian: .NotApplicable, kind: .Bytes, size_bytes: len, time_units: .None }
+}
+@inline(always)
+pub fn TypeStr.void_bytes(len: u64) -> TypeStr {
+    TypeStr { endian: .NotApplicable, kind: .Void, size_bytes: len, time_units: .None }
+}
+pub fn TypeStr.unicode(endian: Endianness, code_units: u64) -> TypeStr fails { NpyError } {
+    TypeStr.new(endian, .Unicode, code_units, .None)?
+}
+pub fn TypeStr.datetime(endian: Endianness, units: TimeUnits) -> TypeStr fails { NpyError } {
+    TypeStr.new(endian, .Datetime, 8u64, .Some(units))?
+}
+pub fn TypeStr.timedelta(endian: Endianness, units: TimeUnits) -> TypeStr fails { NpyError } {
+    TypeStr.new(endian, .Timedelta, 8u64, .Some(units))?
+}
+@inline(always)
+pub fn TypeStr.object() -> TypeStr {
+    TypeStr { endian: .NotApplicable, kind: .Object, size_bytes: 0u64, time_units: .None }
+}
+
+// ---------------------------------------------------------------------------
+// Structured DType & Field
+// ---------------------------------------------------------------------------
+
+/// A named field inside a NumPy structured record `DType`, optionally carrying a fixed
+/// inner array `shape` (empty `shape` denotes a single scalar or nested record field).
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str
+    pub dtype: DType
+    pub shape: Vec<u64>
+}
+
+/// Complete NumPy `dtype`: either a scalar `Plain(TypeStr)` or a structured `Record(Vec<Field>)`.
+@derive(Eq, Show)
+pub enum DType {
+    /// Unstructured scalar/primitive/string/void descriptor (e.g. `'<f4'`).
+    Plain(TypeStr)
+    /// Structured compound record descriptor (e.g. `[('x', '<f4'), ('y', '<f4'), ('id', '<u4')]`).
+    Record(Vec<Field>)
+}
+
+/// Construct a `DType.Plain(ts)`.
+@inline(always)
+pub fn DType.plain(ts: TypeStr) -> DType {
+    .Plain(ts)
+}
+
+/// Construct a `DType.Record(fields)`.
+@inline(always)
+pub fn DType.record(move fields: Vec<Field>) -> DType {
+    .Record(move fields)
+}
+
+/// Construct a `Field` with no sub-array shape (`shape = []`).
+pub fn Field.new(name: str, move dtype: DType) -> Field {
+    Field { name: name.clone(), dtype: move dtype, shape: [] }
+}
+
+/// Construct a `Field` with a fixed inner array `shape`.
+pub fn Field.with_shape(name: str, move dtype: DType, move shape: Vec<u64>) -> Field {
+    Field { name: name.clone(), dtype: move dtype, shape: move shape }
+}
+
+/// Convenience: construct a scalar `Plain` field without a sub-array shape.
+pub fn Field.plain(name: str, ts: TypeStr) -> Field {
+    Field { name: name.clone(), dtype: .Plain(ts), shape: [] }
+}
+
+/// Convenience: construct a `Plain` field with a fixed sub-array `shape` copied from a slice.
+pub fn Field.plain_array(name: str, ts: TypeStr, dims: [u64]) -> Field {
+    let sh: Vec<u64> = Vec.with_capacity<u64>(dims.len())
+    let i: u64 = 0u64
+    while i < dims.len() {
+        sh.push(dims[i])
+        i += 1u64
+    }
+    Field { name: name.clone(), dtype: .Plain(ts), shape: move sh }
+}
+
+/// Deep-clone a `Field`.
+pub fn Field.clone_field(f: Field) -> Field {
+    let sh: Vec<u64> = Vec.with_capacity<u64>(f.shape.len())
+    let i: u64 = 0u64
+    while i < f.shape.len() {
+        sh.push(f.shape[i])
+        i += 1u64
+    }
+    Field {
+        name: f.name.clone(),
+        dtype: f.dtype.clone_dtype(),
+        shape: move sh,
+    }
+}
+
+/// Deep-clone a `DType`.
+pub fn DType.clone_dtype(dt: DType) -> DType {
+    match dt {
+        .Plain(ts) => .Plain(ts),
+        .Record(fields) => {
+            let out: Vec<Field> = Vec.with_capacity<Field>(fields.len())
+            let i: u64 = 0u64
+            while i < fields.len() {
+                out.push(fields[i].clone_field())
+                i += 1u64
+            }
+            .Record(move out)
+        },
+    }
+}
+
+/// Extract the `TypeStr` if `dt` is `DType.Plain`, otherwise `.None`.
+@inline(always)
+pub fn DType.as_plain(dt: DType) -> Option<TypeStr> {
+    match dt {
+        .Plain(ts) => .Some(ts),
+        .Record(_) => .None,
+    }
+}
+
+/// True if `dt` or any nested field contains a pickled `|O` (`Object`) dtype.
+pub fn DType.uses_object(dt: DType) -> bool {
+    match dt {
+        .Plain(ts) => ts.uses_object(),
+        .Record(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if fields[i].dtype.uses_object() {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+    }
+}
+
+/// Checked total element count of `f.shape` (`1` when `f.shape` is empty).
+pub fn Field.element_count(f: Field) -> u64 fails { NpyError } {
+    checked_shape_product(f.shape.view_of())?
+}
+
+/// Checked wire byte width of a single structured field (`f.dtype.item_bytes() * product(f.shape)`).
+pub fn Field.item_bytes(f: Field) -> u64 fails { NpyError } {
+    let base: u64 = f.dtype.item_bytes()?
+    let elems: u64 = checked_shape_product(f.shape.view_of())?
+    checked_mul_u64(base, elems)?
+}
+
+/// Checked wire byte width of one item of `dt`.
+/// Fails with `UnsupportedObjectDType` on `|O` or `IntegerOverflow` on overflow.
+pub fn DType.item_bytes(dt: DType) -> u64 fails { NpyError } {
+    match dt {
+        .Plain(ts) => ts.item_bytes()?,
+        .Record(fields) => {
+            let total: u64 = 0u64
+            let i: u64 = 0u64
+            while i < fields.len() {
+                let fb: u64 = fields[i].item_bytes()?
+                total = checked_add_u64(total, fb)?
+                i += 1u64
+            }
+            total
+        },
+    }
+}
+
+/// Compute the byte offset of field `field_index` inside a `DType.Record`.
+pub fn DType.field_offset(dt: DType, field_index: u64) -> u64 fails { NpyError } {
+    match dt {
+        .Plain(_) => fail .DTypeMismatch,
+        .Record(fields) => {
+            if field_index >= fields.len() {
+                fail .IndexOutOfBounds { index: field_index, limit: fields.len() }
+            }
+            let off: u64 = 0u64
+            let i: u64 = 0u64
+            while i < field_index {
+                let fb: u64 = fields[i].item_bytes()?
+                off = checked_add_u64(off, fb)?
+                i += 1u64
+            }
+            off
+        },
+    }
+}
+
+/// Locate a named field inside `DType.Record`, returning `.Some((field_index, byte_offset))`.
+pub fn DType.find_field_offset(dt: DType, name: [u8]) -> Option<(u64, u64)> fails { NpyError } {
+    match dt {
+        .Plain(_) => .None,
+        .Record(fields) => {
+            let off: u64 = 0u64
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if std.bytes.eq(fields[i].name, name) {
+                    return .Some((i, off))
+                }
+                let fb: u64 = fields[i].item_bytes()?
+                off = checked_add_u64(off, fb)?
+                i += 1u64
+            }
+            .None
+        },
+    }
+}
+
+/// Write a Python shape tuple `(d0,)` / `(d0, d1)` / `()` into `out`.
+pub fn write_shape_tuple(shape: [u64], mut out: std.bytes.Bytes) {
+    out.push_byte(40u8) // '('
+    let n: u64 = shape.len()
+    if n == 1u64 {
+        push_u64_decimal(mut out, shape[0u64])
+        out.push_byte(44u8) // ','
+    } else if n > 1u64 {
+        let i: u64 = 0u64
+        while i < n {
+            if i > 0u64 {
+                out.push_byte(44u8) // ','
+                out.push_byte(32u8) // ' '
+            }
+            push_u64_decimal(mut out, shape[i])
+            i += 1u64
+        }
+    }
+    out.push_byte(41u8) // ')'
+}
+
+/// Write the canonical Python literal representation of `dt` for the `.npy` `'descr'` field.
+pub fn DType.write_descr(dt: DType, mut out: std.bytes.Bytes) {
+    match dt {
+        .Plain(ts) => {
+            out.push_byte(39u8) // '\''
+            ts.write_into(mut out)
+            out.push_byte(39u8) // '\''
+        },
+        .Record(fields) => {
+            out.push_byte(91u8) // '['
+            let i: u64 = 0u64
+            while i < fields.len() {
+                if i > 0u64 {
+                    out.push_byte(44u8) // ','
+                    out.push_byte(32u8) // ' '
+                }
+                out.push_byte(40u8) // '('
+                push_py_string_literal(mut out, fields[i].name)
+                out.push_byte(44u8) // ','
+                out.push_byte(32u8) // ' '
+                fields[i].dtype.write_descr(mut out)
+                if fields[i].shape.len() > 0u64 {
+                    out.push_byte(44u8) // ','
+                    out.push_byte(32u8) // ' '
+                    write_shape_tuple(fields[i].shape.view_of(), mut out)
+                }
+                out.push_byte(41u8) // ')'
+                i += 1u64
+            }
+            out.push_byte(93u8) // ']'
+        },
+    }
+}
+
+/// Format `dt` as a canonical Python literal string for `.npy` `'descr'`.
+pub fn DType.to_descr_str(dt: DType) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    dt.write_descr(mut b)
+    b.into_str_lossy()
+}

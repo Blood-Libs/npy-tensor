@@ -1,0 +1,555 @@
+/// Comprehensive round-trip tests for `NpyWriter`, all typed zero-alloc iterators
+/// (`<f4`, `>f4`, `<f8`, `>f8`, `<i1..i8`, `>i2..i8`, `<u1..u8`, `>u2..u8`, `|b1`,
+/// `<c8`, `>c8`, `<c16`, `>c16`, `|S<n>`, `<U<n>`, `>U<n>`, `|V<n>`, `M8`/`m8`),
+/// structured `RecordReader`/`RecordCursor`, 64-byte alignment, and automatic
+/// NEP-1 v1.0 / v2.0 / v3.0 header version selection.
+namespace npy_tensor
+
+priv fn check_aligned_64(raw: [u8]) fails { NpyError } {
+    let h: NpyHeader = NpyHeader.parse(raw)?
+    assert h.data_offset % 64u64 == 0u64
+    assert raw[h.data_offset - 1u64] == 10u8 // trailing '\n'
+}
+
+test "roundtrip_f32_le_and_be" {
+    let vals: [f32; 6] = [-128.5f32, -0.25f32, 0.0f32, 1.5f32, 42.125f32, 1024.0f32]
+
+    let wl: NpyWriter = NpyWriter.plain(TypeStr.f32_le(), [2u64, 3u64], false)?
+    assert wl.version() == NpyVersion.v1_0()
+    wl.write_f32_slice(vals)?
+    let bl: Vec<u8> = wl.finish()?
+    check_aligned_64(bl.view_of())?
+
+    let vl: PlainNpyView = PlainNpyView.parse(bl.view_of())?
+    assert vl.type_str == TypeStr.f32_le()
+    assert vl.ndim == 2u8 && vl.shape[0u64] == 2u64 && vl.shape[1u64] == 3u64
+    assert !vl.fortran_order
+    let itl: F32Iter = vl.f32_iter()?
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let .Some(x) = itl.next() else { assert false; break }
+        assert x.to_bits() == vals[i].to_bits()
+        assert itl.get(i)?.to_bits() == vals[i].to_bits()
+        i += 1u64
+    }
+    assert itl.next() == .None
+
+    // Big-endian Fortran-order
+    let wb: NpyWriter = NpyWriter.plain(TypeStr.f32_be(), [3u64, 2u64], true)?
+    wb.write_f32_slice(vals)?
+    let bb: Vec<u8> = wb.finish()?
+    check_aligned_64(bb.view_of())?
+
+    let vb: PlainNpyView = PlainNpyView.parse(bb.view_of())?
+    assert vb.type_str == TypeStr.f32_be() && vb.fortran_order
+    let itb: F32Iter = vb.f32_iter()?
+    let j: u64 = 0u64
+    while j < 6u64 {
+        let .Some(x) = itb.next() else { assert false; break }
+        assert x.to_bits() == vals[j].to_bits()
+        j += 1u64
+    }
+}
+
+test "roundtrip_f64_le_and_be" {
+    let vals: [f64; 4] = [-1048576.0625f64, -0.0f64, 3.5f64, 65536.0078125f64]
+
+    let w: NpyWriter = NpyWriter.plain(TypeStr.f64_be(), [2u64, 2u64], false)?
+    w.write_f64_slice(vals)?
+    let bytes: Vec<u8> = w.finish()?
+    check_aligned_64(bytes.view_of())?
+
+    let v: PlainNpyView = PlainNpyView.parse(bytes.view_of())?
+    let it: F64Iter = v.f64_iter()?
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let .Some(x) = it.next() else { assert false; break }
+        assert x.to_bits() == vals[i].to_bits()
+        i += 1u64
+    }
+    assert it.next() == .None
+
+    let w2: NpyWriter = NpyWriter.plain(TypeStr.f64_le(), [4u64], false)?
+    w2.write_f64_slice(vals)?
+    let b2: Vec<u8> = w2.finish()?
+    let v2: PlainNpyView = PlainNpyView.parse(b2.view_of())?
+    let it2: F64Iter = v2.f64_iter()?
+    assert it2.get(3u64)?.to_bits() == vals[3u64].to_bits()
+}
+
+test "roundtrip_all_signed_ints_le_and_be" {
+    // i8
+    let w8: NpyWriter = NpyWriter.plain(TypeStr.i8(), [4u64], false)?
+    w8.write_i8_slice([-128i8, -1i8, 0i8, 127i8])?
+    let b8: Vec<u8> = w8.finish()?
+    let v8: PlainNpyView = PlainNpyView.parse(b8.view_of())?
+    let it8: I8Iter = v8.i8_iter()?
+    assert it8.next() == .Some(-128i8)
+    assert it8.next() == .Some(-1i8)
+    assert it8.next() == .Some(0i8)
+    assert it8.next() == .Some(127i8)
+    assert it8.next() == .None
+
+    // i16 LE & BE
+    let w16: NpyWriter = NpyWriter.plain(TypeStr.i16_be(), [3u64], false)?
+    w16.write_i16_slice([-32768i16, -42i16, 32767i16])?
+    let b16: Vec<u8> = w16.finish()?
+    let it16: I16Iter = PlainNpyView.parse(b16.view_of())?.i16_iter()?
+    assert it16.next() == .Some(-32768i16)
+    assert it16.next() == .Some(-42i16)
+    assert it16.next() == .Some(32767i16)
+
+    // i32 LE & BE
+    let w32: NpyWriter = NpyWriter.plain(TypeStr.i32_le(), [3u64], false)?
+    w32.write_i32_slice([-2_000_000_000i32, 0i32, 2_000_000_000i32])?
+    let b32: Vec<u8> = w32.finish()?
+    let it32: I32Iter = PlainNpyView.parse(b32.view_of())?.i32_iter()?
+    assert it32.next() == .Some(-2_000_000_000i32)
+    assert it32.next() == .Some(0i32)
+    assert it32.next() == .Some(2_000_000_000i32)
+
+    // i64 BE
+    let w64: NpyWriter = NpyWriter.plain(TypeStr.i64_be(), [2u64], false)?
+    w64.write_i64(-9_000_000_000_000i64)?
+    w64.write_i64(9_000_000_000_000i64)?
+    let b64: Vec<u8> = w64.finish()?
+    let it64: I64Iter = PlainNpyView.parse(b64.view_of())?.i64_iter()?
+    assert it64.next() == .Some(-9_000_000_000_000i64)
+    assert it64.next() == .Some(9_000_000_000_000i64)
+
+    // datetime64 (<M8[ns]) read via I64Iter
+    let wdt: NpyWriter = NpyWriter.plain(TypeStr.datetime(.Little, .Nanosecond)?, [2u64], false)?
+    wdt.write_i64_slice([1_700_000_000_000_000_000i64, -86_400_000_000_000i64])?
+    let bdt: Vec<u8> = wdt.finish()?
+    let vdt: PlainNpyView = PlainNpyView.parse(bdt.view_of())?
+    assert vdt.type_str.time_units == .Some(.Nanosecond)
+    let idt: I64Iter = vdt.i64_iter()?
+    assert idt.next() == .Some(1_700_000_000_000_000_000i64)
+    assert idt.next() == .Some(-86_400_000_000_000i64)
+}
+
+test "roundtrip_all_unsigned_ints_le_and_be" {
+    let w1: NpyWriter = NpyWriter.plain(TypeStr.u8(), [4u64], false)?
+    w1.write_u8_slice([0u8, 1u8, 128u8, 255u8])?
+    let it1: U8Iter = PlainNpyView.parse(w1.finish()?.view_of())?.u8_iter()?
+    assert it1.next() == .Some(0u8) && it1.next() == .Some(1u8)
+    assert it1.next() == .Some(128u8) && it1.next() == .Some(255u8)
+
+    let w2: NpyWriter = NpyWriter.plain(TypeStr.u16_be(), [2u64], false)?
+    w2.write_u16_slice([0x1234u16, 0xFFFFu16])?
+    let it2: U16Iter = PlainNpyView.parse(w2.finish()?.view_of())?.u16_iter()?
+    assert it2.next() == .Some(0x1234u16) && it2.next() == .Some(0xFFFFu16)
+
+    let w4: NpyWriter = NpyWriter.plain(TypeStr.u32_le(), [2u64], false)?
+    w4.write_u32_slice([0xDEAD_BEEFu32, 0x0102_0304u32])?
+    let it4: U32Iter = PlainNpyView.parse(w4.finish()?.view_of())?.u32_iter()?
+    assert it4.next() == .Some(0xDEAD_BEEFu32) && it4.next() == .Some(0x0102_0304u32)
+
+    let w8: NpyWriter = NpyWriter.plain(TypeStr.u64_be(), [2u64], false)?
+    w8.write_u64_slice([0x0123_4567_89AB_CDEFu64, 0xFFFF_FFFF_FFFF_FFFEu64])?
+    let it8: U64Iter = PlainNpyView.parse(w8.finish()?.view_of())?.u64_iter()?
+    assert it8.next() == .Some(0x0123_4567_89AB_CDEFu64)
+    assert it8.next() == .Some(0xFFFF_FFFF_FFFF_FFFEu64)
+}
+
+test "roundtrip_bool_and_invalid_bool_byte_rejection" {
+    let wb: NpyWriter = NpyWriter.plain(TypeStr.bool_type(), [5u64], false)?
+    wb.write_bool_slice([true, false, true, true, false])?
+    let raw: Vec<u8> = wb.finish()?
+    check_aligned_64(raw.view_of())?
+
+    let v: PlainNpyView = PlainNpyView.parse(raw.view_of())?
+    let bit: BoolIter = v.bool_iter()?
+    assert bit.next()? == .Some(true)
+    assert bit.next()? == .Some(false)
+    assert bit.next()? == .Some(true)
+    assert bit.next()? == .Some(true)
+    assert bit.next()? == .Some(false)
+    assert bit.next()? == .None
+
+    // Corrupt byte 2 to 0x02 => BoolIter must reject with InvalidBoolByte
+    let bad: Vec<u8> = raw.view_of().to_vec()
+    bad[v.data_offset + 2u64] = 2u8
+    let vb: PlainNpyView = PlainNpyView.parse(bad.view_of())?
+    let bit2: BoolIter = vb.bool_iter()?
+    assert bit2.next()? == .Some(true)
+    assert bit2.next()? == .Some(false)
+    let rej: Result<Option<bool>, NpyError> = try { bit2.next()? }
+    assert rej is .Err(.InvalidBoolByte { offset: 2u64, value: 2u8 })
+}
+
+test "roundtrip_complex64_and_complex128" {
+    let w8: NpyWriter = NpyWriter.plain(TypeStr.c8_le(), [2u64], false)?
+    w8.write_c8(1.5f32, -2.25f32)?
+    w8.write_c8(0.0f32, 8.0f32)?
+    let b8: Vec<u8> = w8.finish()?
+    let it8: Complex64Iter = PlainNpyView.parse(b8.view_of())?.c8_iter()?
+    let .Some((r0, i0)) = it8.next() else { assert false; return }
+    let .Some((r1, i1)) = it8.next() else { assert false; return }
+    assert r0.to_bits() == 1.5f32.to_bits() && i0.to_bits() == (-2.25f32).to_bits()
+    assert r1.to_bits() == 0.0f32.to_bits() && i1.to_bits() == 8.0f32.to_bits()
+    assert it8.next() == .None
+
+    let w16: NpyWriter = NpyWriter.plain(TypeStr.c16_be(), [2u64], false)?
+    w16.write_c16(-4.5f64, 16.25f64)?
+    w16.write_c16(32.0f64, -64.5f64)?
+    let b16: Vec<u8> = w16.finish()?
+    let it16: Complex128Iter = PlainNpyView.parse(b16.view_of())?.c16_iter()?
+    let .Some((dr0, di0)) = it16.next() else { assert false; return }
+    let .Some((dr1, di1)) = it16.next() else { assert false; return }
+    assert dr0.to_bits() == (-4.5f64).to_bits() && di0.to_bits() == 16.25f64.to_bits()
+    assert dr1.to_bits() == 32.0f64.to_bits() && di1.to_bits() == (-64.5f64).to_bits()
+}
+
+test "roundtrip_fixed_bytes_and_unicode_ucs4" {
+    // |S8 byte strings with trailing NUL trimming and preserved interior NUL
+    let ws: NpyWriter = NpyWriter.plain(TypeStr.bytes(8u64), [3u64], false)?
+    ws.write_byte_str("hello")?
+    ws.write_byte_str("a\x00b")?
+    ws.write_byte_str("12345678")?
+    let bs: Vec<u8> = ws.finish()?
+    let vs: PlainNpyView = PlainNpyView.parse(bs.view_of())?
+    let sit: ByteStrIter = vs.bytes_iter()?
+    assert std.bytes.eq(sit.next_trimmed() ?? [], "hello")
+    assert std.bytes.eq(sit.next_trimmed() ?? [], "a\x00b")
+    assert std.bytes.eq(sit.next_trimmed() ?? [], "12345678")
+    assert sit.next() == .None
+
+    // <U6 and >U4 Unicode UCS-4 strings (ASCII + Latin + CJK + Emoji)
+    let wu: NpyWriter = NpyWriter.plain(TypeStr.unicode(.Little, 6u64)?, [2u64], false)?
+    wu.write_unicode_codepoints([72u32, 105u32, 0x00E9u32, 0x1F680u32])? // "Hié🚀"
+    wu.write_unicode_codepoints([0x4E2Du32, 0x6587u32])?                 // "中文"
+    let bu: Vec<u8> = wu.finish()?
+    let vu: PlainNpyView = PlainNpyView.parse(bu.view_of())?
+    let uit: UnicodeStrIter = vu.unicode_iter()?
+    let .Some(s0) = uit.next_str()? else { assert false; return }
+    let .Some(s1) = uit.next_str()? else { assert false; return }
+    assert s0 == "Hié🚀"
+    assert s1 == "中文"
+    assert uit.next_str()? == .None
+
+    // Invalid UCS-4 code point >= 0x110000 rejected
+    let bad_ucs4: [u8; 4] = [0x00u8, 0x00u8, 0x11u8, 0x00u8] // 0x00110000 LE
+    let bad_cp: Result<str, NpyError> = try { decode_unicode_str(bad_ucs4, false)? }
+    assert bad_cp is .Err(.InvalidUnicodeCodePoint { offset: 0u64, value: 0x11_0000u32 })
+}
+
+test "roundtrip_structured_records_with_record_reader" {
+    // dtype = [('x', '<f4'), ('y', '<f4'), ('id', '<u4'), ('rgb', '|u1', (3,)), ('ok', '|b1')]
+    let fields: Vec<Field> = [
+        Field.plain("x", TypeStr.f32_le()),
+        Field.plain("y", TypeStr.f32_le()),
+        Field.plain("id", TypeStr.u32_le()),
+        Field.plain_array("rgb", TypeStr.u8(), [3u64]),
+        Field.plain("ok", TypeStr.bool_type()),
+    ]
+    let dt: DType = DType.record(move fields)
+    assert dt.item_bytes()? == 16u64
+
+    let w: NpyWriter = NpyWriter.new(dt.clone_dtype(), [2u64], false)?
+    // Record 0
+    let r0: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    push_f32_end(mut r0, 1.5f32, false)
+    push_f32_end(mut r0, -3.25f32, false)
+    r0.push_u32_le(1001u32)
+    r0.push_bytes([10u8, 20u8, 30u8])
+    r0.push_byte(1u8)
+    w.write_raw_record(r0.view_of())?
+
+    // Record 1
+    let r1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    push_f32_end(mut r1, 42.0f32, false)
+    push_f32_end(mut r1, 0.5f32, false)
+    r1.push_u32_le(2002u32)
+    r1.push_bytes([255u8, 128u8, 0u8])
+    r1.push_byte(0u8)
+    w.write_raw_record(r1.view_of())?
+
+    let bytes: Vec<u8> = w.finish()?
+    check_aligned_64(bytes.view_of())?
+
+    let hdr: NpyHeader = NpyHeader.parse(bytes.view_of())?
+    assert hdr.dtype == dt
+    assert hdr.element_count == 2u64
+    let rr: RecordReader = hdr.records(bytes.view_of())?
+    assert rr.len() == 2u64
+
+    let .Some(c0) = rr.next_record() else { assert false; return }
+    assert c0.read_f32(.Little)?.to_bits() == 1.5f32.to_bits()
+    assert c0.read_f32(.Little)?.to_bits() == (-3.25f32).to_bits()
+    assert c0.read_u32(.Little)? == 1001u32
+    assert std.bytes.eq(c0.read_bytes(3u64)?, [10u8, 20u8, 30u8])
+    assert c0.read_bool()?
+    assert c0.remaining() == 0u64
+
+    let .Some(c1) = rr.next_record() else { assert false; return }
+    assert c1.read_f32(.Little)?.to_bits() == 42.0f32.to_bits()
+    assert c1.read_f32(.Little)?.to_bits() == 0.5f32.to_bits()
+    assert c1.read_u32(.Little)? == 2002u32
+    assert std.bytes.eq(c1.read_bytes(3u64)?, [255u8, 128u8, 0u8])
+    assert !c1.read_bool()?
+    assert rr.next_record() == .None
+
+    // Random access record_at + seek to field offset
+    let .Some((_, id_off)) = hdr.dtype.find_field_offset("id")? else { assert false; return }
+    let c1_rand: RecordCursor = rr.record_at(1u64)?
+    c1_rand.seek(id_off)?
+    assert c1_rand.read_u32(.Little)? == 2002u32
+}
+
+test "writer_auto_selects_v3_for_utf8_and_v2_for_large_headers" {
+    // 1. UTF-8 field name automatically selects NEP-1 v3.0
+    let f_utf8: Vec<Field> = [Field.plain("preço_R$", TypeStr.f64_le())]
+    let w3: NpyWriter = NpyWriter.new(.Record(move f_utf8), [1u64], false)?
+    assert w3.version() == NpyVersion.v3_0()
+    assert w3.data_offset() % 64u64 == 0u64
+    let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    push_f64_end(mut rec, 19.75f64, false)
+    w3.write_raw_record(rec.view_of())?
+    let b3: Vec<u8> = w3.finish()?
+    let h3: NpyHeader = NpyHeader.parse(b3.view_of())?
+    assert h3.version == NpyVersion.v3_0()
+    assert h3.dtype.find_field_offset("preço_R$")? == .Some((0u64, 0u64))
+
+    // 2. Large structured ASCII header (> 65535 bytes) automatically upgrades to NEP-1 v2.0
+    // 2600 fields of ~27 bytes each ≈ 70 KiB > 65535 B
+    let many_fields: Vec<Field> = Vec.with_capacity<Field>(2600u64)
+    let k: u64 = 0u64
+    while k < 2600u64 {
+        let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+        nb.push_str("field_col_")
+        push_u64_decimal(mut nb, k)
+        many_fields.push(Field.plain(nb.into_str_lossy(), TypeStr.u8()))
+        k += 1u64
+    }
+    let w2: NpyWriter = NpyWriter.new(.Record(move many_fields), [0u64], false)?
+    let w2_off: u64 = w2.data_offset()
+    assert w2.version() == NpyVersion.v2_0()
+    assert w2_off > 65535u64
+    assert w2_off % 64u64 == 0u64
+    let b2: Vec<u8> = w2.finish()?
+    let h2: NpyHeader = NpyHeader.parse(b2.view_of())?
+    assert h2.version == NpyVersion.v2_0()
+    assert h2.data_offset == w2_off
+    assert h2.item_bytes()? == 2600u64
+    assert h2.element_count == 0u64
+}
+
+test "writer_rejects_dtype_and_count_mismatches" {
+    let w: NpyWriter = NpyWriter.plain(TypeStr.f32_le(), [2u64], false)?
+    let bad_ty: Result<(), NpyError> = try { w.write_i32(1i32)? }
+    assert bad_ty is .Err(.DTypeMismatch)
+
+    w.write_f32(1.0f32)?
+    // Finishing with 1 of 2 elements fails
+    let bad_fin: Result<Vec<u8>, NpyError> = try { w.finish()? }
+    assert bad_fin is .Err(.ElementCountMismatch { expected: 2u64, written: 1u64 })
+
+    // Exceeding element count fails
+    let w2: NpyWriter = NpyWriter.plain(TypeStr.u8(), [1u64], false)?
+    w2.write_u8(7u8)?
+    let bad_over: Result<(), NpyError> = try { w2.write_u8(8u8)? }
+    assert bad_over is .Err(.ElementCountMismatch { expected: 1u64, written: 2u64 })
+}
+
+test "plain_view_rejects_mismatched_typed_iterators" {
+    let w: NpyWriter = NpyWriter.plain(TypeStr.i32_le(), [2u64], false)?
+    w.write_i32_slice([1i32, 2i32])?
+    let raw: Vec<u8> = w.finish()?
+    let v: PlainNpyView = PlainNpyView.parse(raw.view_of())?
+
+    let m1: Result<F32Iter, NpyError> = try { v.f32_iter()? }
+    let m2: Result<U32Iter, NpyError> = try { v.u32_iter()? }
+    let m3: Result<BoolIter, NpyError> = try { v.bool_iter()? }
+    let m4: Result<Complex64Iter, NpyError> = try { v.c8_iter()? }
+    assert m1 is .Err(.DTypeMismatch)
+    assert m2 is .Err(.DTypeMismatch)
+    assert m3 is .Err(.DTypeMismatch)
+    assert m4 is .Err(.DTypeMismatch)
+}
+
+test "writer_forced_versions_v1_v2_v3_and_rejection" {
+    let w2: NpyWriter = NpyWriter.new_with_version(.Plain(TypeStr.i32_le()), [2u64], false, .Some(NpyVersion.v2_0()))?
+    assert w2.version() == NpyVersion.v2_0()
+    w2.write_i32_slice([10i32, 20i32])?
+    let b2: Vec<u8> = w2.finish()?
+    check_aligned_64(b2.view_of())?
+    assert PlainNpyView.parse(b2.view_of())?.version == NpyVersion.v2_0()
+
+    let w3: NpyWriter = NpyWriter.new_with_version(.Plain(TypeStr.u16_be()), [1u64], true, .Some(NpyVersion.v3_0()))?
+    assert w3.version() == NpyVersion.v3_0()
+    w3.write_u16(0xCAFEu16)?
+    let b3: Vec<u8> = w3.finish()?
+    check_aligned_64(b3.view_of())?
+    assert PlainNpyView.parse(b3.view_of())?.version == NpyVersion.v3_0()
+
+    // Forcing v1.0 with non-ASCII UTF-8 field name must fail
+    let bad_f: Vec<Field> = [Field.plain("ação", TypeStr.u8())]
+    let rej_utf8: Result<NpyWriter, NpyError> = try { NpyWriter.new_with_version(.Record(move bad_f), [0u64], false, .Some(NpyVersion.v1_0()))? }
+    assert rej_utf8 is .Err(.InvalidHeaderEncoding { .. })
+
+    // Forcing unsupported version 2.1 must fail
+    let rej_ver: Result<NpyWriter, NpyError> = try { NpyWriter.new_with_version(.Plain(TypeStr.u8()), [0u64], false, .Some(NpyVersion.new(2u8, 1u8)))? }
+    assert rej_ver is .Err(.UnsupportedVersion { major: 2u8, minor: 1u8 })
+}
+
+test "reader_c_vs_fortran_2d_matrix_indexed_lookup" {
+    // 2x3 matrix:
+    //   [ 10, 20, 30 ]
+    //   [ 40, 50, 60 ]
+    // C-order flat:       [10, 20, 30, 40, 50, 60]
+    // Fortran-order flat: [10, 40, 20, 50, 30, 60]
+    let wc: NpyWriter = NpyWriter.plain(TypeStr.i32_le(), [2u64, 3u64], false)?
+    wc.write_i32_slice([10i32, 20i32, 30i32, 40i32, 50i32, 60i32])?
+    let bc: Vec<u8> = wc.finish()?
+
+    let wf: NpyWriter = NpyWriter.plain(TypeStr.i32_le(), [2u64, 3u64], true)?
+    wf.write_i32_slice([10i32, 40i32, 20i32, 50i32, 30i32, 60i32])?
+    let bf: Vec<u8> = wf.finish()?
+
+    let vc: PlainNpyView = PlainNpyView.parse(bc.view_of())?
+    let vf: PlainNpyView = PlainNpyView.parse(bf.view_of())?
+    let ic: I32Iter = vc.i32_iter()?
+    let ifor: I32Iter = vf.i32_iter()?
+
+    let r: u64 = 0u64
+    while r < 2u64 {
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let val_c: i32 = ic.get(vc.index_flat([r, c])?)?
+            let val_f: i32 = ifor.get(vf.index_flat([r, c])?)?
+            assert val_c == val_f
+            c += 1u64
+        }
+        r += 1u64
+    }
+}
+
+test "reader_remaining_endian_integer_pairs" {
+    // i16 LE
+    let w1: NpyWriter = NpyWriter.plain(TypeStr.i16_le(), [2u64], false)?
+    w1.write_i16_slice([-12345i16, 23456i16])?
+    let it1: I16Iter = PlainNpyView.parse(w1.finish()?.view_of())?.i16_iter()?
+    assert it1.next() == .Some(-12345i16) && it1.next() == .Some(23456i16)
+
+    // u16 LE
+    let w2: NpyWriter = NpyWriter.plain(TypeStr.u16_le(), [2u64], false)?
+    w2.write_u16_slice([0x00FFu16, 0xFF00u16])?
+    let it2: U16Iter = PlainNpyView.parse(w2.finish()?.view_of())?.u16_iter()?
+    assert it2.next() == .Some(0x00FFu16) && it2.next() == .Some(0xFF00u16)
+
+    // i32 BE
+    let w3: NpyWriter = NpyWriter.plain(TypeStr.i32_be(), [2u64], false)?
+    w3.write_i32_slice([-987654321i32, 123456789i32])?
+    let it3: I32Iter = PlainNpyView.parse(w3.finish()?.view_of())?.i32_iter()?
+    assert it3.next() == .Some(-987654321i32) && it3.next() == .Some(123456789i32)
+
+    // u32 BE
+    let w4: NpyWriter = NpyWriter.plain(TypeStr.u32_be(), [2u64], false)?
+    w4.write_u32_slice([0xCAFE_BABEu32, 0x8000_0001u32])?
+    let it4: U32Iter = PlainNpyView.parse(w4.finish()?.view_of())?.u32_iter()?
+    assert it4.next() == .Some(0xCAFE_BABEu32) && it4.next() == .Some(0x8000_0001u32)
+
+    // i64 LE
+    let w5: NpyWriter = NpyWriter.plain(TypeStr.i64_le(), [2u64], false)?
+    w5.write_i64_slice([-1_000_000_000_000i64, 1_000_000_000_000i64])?
+    let it5: I64Iter = PlainNpyView.parse(w5.finish()?.view_of())?.i64_iter()?
+    assert it5.next() == .Some(-1_000_000_000_000i64) && it5.next() == .Some(1_000_000_000_000i64)
+
+    // u64 LE
+    let w6: NpyWriter = NpyWriter.plain(TypeStr.u64_le(), [2u64], false)?
+    w6.write_u64_slice([0x0011_2233_4455_6677u64, 0x8899_AABB_CCDD_EEFFu64])?
+    let it6: U64Iter = PlainNpyView.parse(w6.finish()?.view_of())?.u64_iter()?
+    assert it6.next() == .Some(0x0011_2233_4455_6677u64) && it6.next() == .Some(0x8899_AABB_CCDD_EEFFu64)
+}
+
+test "reader_void_bytes_timedelta_and_bulk_write" {
+    // |V4 raw void blobs using bulk write_raw_records
+    let wv: NpyWriter = NpyWriter.plain(TypeStr.void_bytes(4u64), [2u64], false)?
+    wv.write_raw_records(2u64, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8])?
+    let bv: Vec<u8> = wv.finish()?
+    let vv: PlainNpyView = PlainNpyView.parse(bv.view_of())?
+    let vit: ByteStrIter = vv.bytes_iter()?
+    assert std.bytes.eq(vit.get(0u64)?, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+    assert std.bytes.eq(vit.get(1u64)?, [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+
+    // >m8[ms] timedelta64
+    let wt: NpyWriter = NpyWriter.plain(TypeStr.timedelta(.Big, .Millisecond)?, [2u64], false)?
+    wt.write_i64_slice([-5000i64, 86400000i64])?
+    let bt: Vec<u8> = wt.finish()?
+    let vt: PlainNpyView = PlainNpyView.parse(bt.view_of())?
+    assert vt.type_str.kind == .Timedelta && vt.type_str.time_units == .Some(.Millisecond)
+    let tit: I64Iter = vt.i64_iter()?
+    assert tit.next() == .Some(-5000i64) && tit.next() == .Some(86400000i64)
+}
+
+test "reader_nested_record_with_subshape_cursor" {
+    // [('pts', [('x', '<f4'), ('y', '<f4')], (2,)), ('tag', '|S4')] -> 2*8 + 4 = 20B/record
+    let pt_fields: Vec<Field> = [
+        Field.plain("x", TypeStr.f32_le()),
+        Field.plain("y", TypeStr.f32_le()),
+    ]
+    let top_fields: Vec<Field> = [
+        Field.with_shape("pts", .Record(move pt_fields), [2u64]),
+        Field.plain("tag", TypeStr.bytes(4u64)),
+    ]
+    let dt: DType = DType.record(move top_fields)
+    assert dt.item_bytes()? == 20u64
+
+    let w: NpyWriter = NpyWriter.new(dt.clone_dtype(), [1u64], false)?
+    let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    push_f32_end(mut rec, 1.0f32, false)
+    push_f32_end(mut rec, 2.0f32, false)
+    push_f32_end(mut rec, 3.0f32, false)
+    push_f32_end(mut rec, 4.0f32, false)
+    rec.push_bytes([65u8, 66u8, 0u8, 0u8]) // "AB\0\0"
+    w.write_raw_record(rec.view_of())?
+    let bytes: Vec<u8> = w.finish()?
+
+    let hdr: NpyHeader = NpyHeader.parse(bytes.view_of())?
+    assert hdr.dtype == dt
+    let rr: RecordReader = hdr.records(bytes.view_of())?
+    let .Some(c) = rr.next_record() else { assert false; return }
+    assert c.read_f32(.Little)?.to_bits() == 1.0f32.to_bits()
+    assert c.read_f32(.Little)?.to_bits() == 2.0f32.to_bits()
+    assert c.read_f32(.Little)?.to_bits() == 3.0f32.to_bits()
+    assert c.read_f32(.Little)?.to_bits() == 4.0f32.to_bits()
+    assert std.bytes.eq(c.read_bytes_trimmed(4u64)?, "AB")
+    assert c.remaining() == 0u64
+}
+
+test "reader_bounds_checks_and_unicode_surrogate_and_interior_nul" {
+    // Out-of-bounds random access on typed iterator and RecordReader/RecordCursor
+    let w: NpyWriter = NpyWriter.plain(TypeStr.u32_le(), [1u64], false)?
+    w.write_u32(7u32)?
+    let raw: Vec<u8> = w.finish()?
+    let it: U32Iter = PlainNpyView.parse(raw.view_of())?.u32_iter()?
+    let e_oob: Result<u32, NpyError> = try { it.get(1u64)? }
+    assert e_oob is .Err(.IndexOutOfBounds { index: 1u64, limit: 1u64 })
+
+    let rr: RecordReader = RecordReader.new([1u8, 2u8, 3u8, 4u8], 1u64, 4u64)?
+    let e_rr: Result<RecordCursor, NpyError> = try { rr.record_at(1u64)? }
+    assert e_rr is .Err(.IndexOutOfBounds { index: 1u64, limit: 1u64 })
+    let c: RecordCursor = rr.record_at(0u64)?
+    let e_skip: Result<(), NpyError> = try { c.skip(5u64)? }
+    assert e_skip is .Err(.Truncated { needed: 5u64, available: 4u64 })
+
+    // Interior U+0000 preserved in UnicodeCodePointsIter while trailing U+0000 stripped
+    let u_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    u_buf.push_u32_be(65u32)  // 'A'
+    u_buf.push_u32_be(0u32)   // interior NUL
+    u_buf.push_u32_be(66u32)  // 'B'
+    u_buf.push_u32_be(0u32)   // trailing NUL pad
+    let cp_it: UnicodeCodePointsIter = UnicodeCodePointsIter.new(u_buf.view_of(), true)?
+    assert cp_it.len() == 3u64
+    assert cp_it.next()? == .Some(65u32)
+    assert cp_it.next()? == .Some(0u32)
+    assert cp_it.next()? == .Some(66u32)
+    assert cp_it.next()? == .None
+
+    // Surrogate code point 0xD800 rejected by decode_unicode_str
+    let sur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    sur.push_u32_le(0xD800u32)
+    let e_sur: Result<str, NpyError> = try { decode_unicode_str(sur.view_of(), false)? }
+    assert e_sur is .Err(.InvalidUnicodeCodePoint { offset: 0u64, value: 0xD800u32 })
+}

@@ -1,0 +1,397 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `PlainNpyView.parse`
+/// and all typed streaming iterators (`<f4`, `>f8`, `<i4`, `|u1`, `<c8`, `|b1`, `>i2`,
+/// `>u8`, `|S8`, `<U4`, `RecordReader`/`RecordCursor`), plus `std.Tape` round-trip
+/// property tests and zero-trap fuzzing on arbitrary bytes.
+namespace npy_tensor
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_read_f32(raw: [u8]) -> u64 fails { NpyError } {
+    let v: PlainNpyView = PlainNpyView.parse(raw)?
+    let st: [u64; 8] = v.strides()?
+    let acc: u64 = v.element_count + st[0u64]
+    let it: F32Iter = v.f32_iter()?
+    loop {
+        let .Some(x) = it.next() else { break }
+        acc = acc * 31u64 + x.to_bits().to_u64()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_read_f64(raw: [u8]) -> u64 fails { NpyError } {
+    let v: PlainNpyView = PlainNpyView.parse(raw)?
+    let acc: u64 = v.element_count
+    let it: F64Iter = v.f64_iter()?
+    loop {
+        let .Some(x) = it.next() else { break }
+        acc = acc * 31u64 + x.to_bits()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_read_i32(raw: [u8]) -> u64 fails { NpyError } {
+    let v: PlainNpyView = PlainNpyView.parse(raw)?
+    let acc: u64 = v.index_flat([1u64, 2u64])?
+    let it: I32Iter = v.i32_iter()?
+    loop {
+        let .Some(x) = it.next() else { break }
+        acc = acc * 31u64 + x.to_u32().to_u64()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_read_u8(raw: [u8]) -> u64 fails { NpyError } {
+    let v: PlainNpyView = PlainNpyView.parse(raw)?
+    let acc: u64 = v.element_count
+    let it: U8Iter = v.u8_iter()?
+    loop {
+        let .Some(x) = it.next() else { break }
+        acc = acc * 31u64 + x.to_u64()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_read_c8(raw: [u8]) -> u64 fails { NpyError } {
+    let v: PlainNpyView = PlainNpyView.parse(raw)?
+    let acc: u64 = v.element_count
+    let it: Complex64Iter = v.c8_iter()?
+    loop {
+        let .Some((re, im)) = it.next() else { break }
+        acc = acc * 31u64 + re.to_bits().to_u64() + im.to_bits().to_u64()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_read_bool(raw: [u8]) -> u64 fails { NpyError } {
+    let v: PlainNpyView = PlainNpyView.parse(raw)?
+    let acc: u64 = v.element_count
+    let it: BoolIter = v.bool_iter()?
+    loop {
+        let .Some(b) = it.next()? else { break }
+        acc = acc * 31u64 + (if b { 1u64 } else { 0u64 })
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_read_str_and_unicode(raw_s: [u8], raw_u: [u8]) -> u64 fails { NpyError } {
+    let vs: PlainNpyView = PlainNpyView.parse(raw_s)?
+    let acc: u64 = 0u64
+    let sit: ByteStrIter = vs.bytes_iter()?
+    loop {
+        let .Some(bs) = sit.next_trimmed() else { break }
+        let i: u64 = 0u64
+        while i < bs.len() {
+            acc = acc * 31u64 + bs[i].to_u64()
+            i += 1u64
+        }
+    }
+
+    let vu: PlainNpyView = PlainNpyView.parse(raw_u)?
+    let uit: UnicodeStrIter = vu.unicode_iter()?
+    loop {
+        let .Some(cp_it) = uit.next_codepoints()? else { break }
+        loop {
+            let .Some(cp) = cp_it.next()? else { break }
+            acc = acc * 31u64 + cp.to_u64()
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_record_cursor_walk(payload: [u8], count: u64) -> u64 fails { NpyError } {
+    let rr: RecordReader = RecordReader.new(payload, count, 12u64)?
+    let acc: u64 = 0u64
+    loop {
+        let .Some(c) = rr.next_record() else { break }
+        let x: f32 = c.read_f32(.Little)?
+        let y: f32 = c.read_f32(.Little)?
+        let id: u32 = c.read_u32(.Little)?
+        acc = acc * 31u64 + x.to_bits().to_u64() + y.to_bits().to_u64() + id.to_u64()
+    }
+    acc
+}
+
+test "budget_zero_alloc_plain_parse_and_f4_f8_i4_u1_c8_b1" {
+    // <f4
+    let wf4: NpyWriter = NpyWriter.plain(TypeStr.f32_le(), [2u64, 4u64], false)?
+    wf4.write_f32_slice([-3.5f32, -1.0f32, 0.0f32, 0.25f32, 1.5f32, 2.0f32, 8.75f32, 16.0f32])?
+    let bf4: Vec<u8> = wf4.finish()?
+    assert zero_alloc_read_f32(bf4.view_of())? != 0u64
+
+    // >f8
+    let wf8: NpyWriter = NpyWriter.plain(TypeStr.f64_be(), [2u64, 2u64], true)?
+    wf8.write_f64_slice([-1024.5f64, 0.125f64, 42.0f64, 65536.25f64])?
+    let bf8: Vec<u8> = wf8.finish()?
+    assert zero_alloc_read_f64(bf8.view_of())? != 0u64
+
+    // <i4
+    let wi4: NpyWriter = NpyWriter.plain(TypeStr.i32_le(), [2u64, 3u64], false)?
+    wi4.write_i32_slice([-100i32, -1i32, 0i32, 1i32, 42i32, 99999i32])?
+    let bi4: Vec<u8> = wi4.finish()?
+    assert zero_alloc_read_i32(bi4.view_of())? != 0u64
+
+    // |u1
+    let wu1: NpyWriter = NpyWriter.plain(TypeStr.u8(), [8u64], false)?
+    wu1.write_u8_slice([0u8, 1u8, 2u8, 3u8, 127u8, 128u8, 254u8, 255u8])?
+    let bu1: Vec<u8> = wu1.finish()?
+    assert zero_alloc_read_u8(bu1.view_of())? != 0u64
+
+    // <c8
+    let wc8: NpyWriter = NpyWriter.plain(TypeStr.c8_le(), [2u64], false)?
+    wc8.write_c8(1.0f32, -2.0f32)?
+    wc8.write_c8(3.5f32, 4.25f32)?
+    let bc8: Vec<u8> = wc8.finish()?
+    assert zero_alloc_read_c8(bc8.view_of())? != 0u64
+
+    // |b1
+    let wb1: NpyWriter = NpyWriter.plain(TypeStr.bool_type(), [6u64], false)?
+    wb1.write_bool_slice([true, false, true, false, true, true])?
+    let bb1: Vec<u8> = wb1.finish()?
+    assert zero_alloc_read_bool(bb1.view_of())? != 0u64
+}
+
+test "budget_zero_alloc_bytestr_unicode_and_record_reader" {
+    let ws: NpyWriter = NpyWriter.plain(TypeStr.bytes(8u64), [2u64], false)?
+    ws.write_byte_str("blood")?
+    ws.write_byte_str("tensor")?
+    let bs: Vec<u8> = ws.finish()?
+
+    let wu: NpyWriter = NpyWriter.plain(TypeStr.unicode(.Little, 4u64)?, [2u64], false)?
+    wu.write_unicode_codepoints([65u32, 66u32, 0x00E9u32])?
+    wu.write_unicode_codepoints([0x1F600u32])?
+    let bu: Vec<u8> = wu.finish()?
+
+    assert zero_alloc_read_str_and_unicode(bs.view_of(), bu.view_of())? != 0u64
+
+    let rec_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    push_f32_end(mut rec_buf, 1.0f32, false)
+    push_f32_end(mut rec_buf, 2.0f32, false)
+    rec_buf.push_u32_le(77u32)
+    push_f32_end(mut rec_buf, -3.5f32, false)
+    push_f32_end(mut rec_buf, 4.5f32, false)
+    rec_buf.push_u32_le(88u32)
+    assert zero_alloc_record_cursor_walk(rec_buf.view_of(), 2u64)? != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Round-Trip & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "prop_tape_roundtrip_plain_arrays_all_orders_and_dtypes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let fortran: bool = t.pick(2u64) == 1u64
+        let ndim: u64 = t.pick(4u64) // 0..=3
+        let sh: Vec<u64> = Vec.with_capacity<u64>(ndim)
+        let d: u64 = 0u64
+        while d < ndim {
+            sh.push(t.pick(5u64)) // 0..=4 (includes empty shapes)
+            d += 1u64
+        }
+        let n_elems: u64 = checked_shape_product(sh.view_of())?
+        let dtype_pick: u64 = t.pick(6u64)
+
+        if dtype_pick == 0u64 {
+            // <f4 or >f4
+            let ts: TypeStr = if t.pick(2u64) == 0u64 { TypeStr.f32_le() } else { TypeStr.f32_be() }
+            let vals: Vec<f32> = Vec.with_capacity<f32>(n_elems)
+            let w: NpyWriter = NpyWriter.plain(ts, sh.view_of(), fortran)?
+            let i: u64 = 0u64
+            while i < n_elems {
+                let v: f32 = (t.pick(1025u64).to_i32() - 512i32).to_f32() * 0.25f32
+                vals.push(v)
+                w.write_f32(v)?
+                i += 1u64
+            }
+            let raw: Vec<u8> = w.finish()?
+            let view: PlainNpyView = PlainNpyView.parse(raw.view_of())?
+            assert view.data_offset % 64u64 == 0u64
+            assert view.fortran_order == fortran
+            assert view.ndim.to_u64() == ndim
+            assert view.element_count == n_elems
+            let it: F32Iter = view.f32_iter()?
+            let k: u64 = 0u64
+            while k < n_elems {
+                let .Some(got) = it.next() else { assert false; break }
+                assert got.to_bits() == vals[k].to_bits()
+                k += 1u64
+            }
+            assert it.next() == .None
+        } else if dtype_pick == 1u64 {
+            // <f8 or >f8
+            let ts: TypeStr = if t.pick(2u64) == 0u64 { TypeStr.f64_le() } else { TypeStr.f64_be() }
+            let vals: Vec<f64> = Vec.with_capacity<f64>(n_elems)
+            let w: NpyWriter = NpyWriter.plain(ts, sh.view_of(), fortran)?
+            let i: u64 = 0u64
+            while i < n_elems {
+                let v: f64 = (t.pick(2049u64).to_i32() - 1024i32).to_f64() * 0.0625f64
+                vals.push(v)
+                w.write_f64(v)?
+                i += 1u64
+            }
+            let raw: Vec<u8> = w.finish()?
+            let view: PlainNpyView = PlainNpyView.parse(raw.view_of())?
+            let it: F64Iter = view.f64_iter()?
+            let k: u64 = 0u64
+            while k < n_elems {
+                let .Some(got) = it.next() else { assert false; break }
+                assert got.to_bits() == vals[k].to_bits()
+                k += 1u64
+            }
+        } else if dtype_pick == 2u64 {
+            // <i4 or >i4
+            let ts: TypeStr = if t.pick(2u64) == 0u64 { TypeStr.i32_le() } else { TypeStr.i32_be() }
+            let vals: Vec<i32> = Vec.with_capacity<i32>(n_elems)
+            let w: NpyWriter = NpyWriter.plain(ts, sh.view_of(), fortran)?
+            let i: u64 = 0u64
+            while i < n_elems {
+                let v: i32 = t.pick(100_000u64).to_i32() - 50_000i32
+                vals.push(v)
+                w.write_i32(v)?
+                i += 1u64
+            }
+            let raw: Vec<u8> = w.finish()?
+            let it: I32Iter = PlainNpyView.parse(raw.view_of())?.i32_iter()?
+            let k: u64 = 0u64
+            while k < n_elems {
+                assert it.next() == .Some(vals[k])
+                k += 1u64
+            }
+        } else if dtype_pick == 3u64 {
+            // <u8 or >u8
+            let ts: TypeStr = if t.pick(2u64) == 0u64 { TypeStr.u64_le() } else { TypeStr.u64_be() }
+            let vals: Vec<u64> = Vec.with_capacity<u64>(n_elems)
+            let w: NpyWriter = NpyWriter.plain(ts, sh.view_of(), fortran)?
+            let i: u64 = 0u64
+            while i < n_elems {
+                let hi: u64 = t.pick(65536u64) << 32u64
+                let lo: u64 = t.pick(65536u64)
+                let v: u64 = hi | lo
+                vals.push(v)
+                w.write_u64(v)?
+                i += 1u64
+            }
+            let raw: Vec<u8> = w.finish()?
+            let it: U64Iter = PlainNpyView.parse(raw.view_of())?.u64_iter()?
+            let k: u64 = 0u64
+            while k < n_elems {
+                assert it.next() == .Some(vals[k])
+                k += 1u64
+            }
+        } else if dtype_pick == 4u64 {
+            // |b1
+            let vals: Vec<bool> = Vec.with_capacity<bool>(n_elems)
+            let w: NpyWriter = NpyWriter.plain(TypeStr.bool_type(), sh.view_of(), fortran)?
+            let i: u64 = 0u64
+            while i < n_elems {
+                let v: bool = t.pick(2u64) == 1u64
+                vals.push(v)
+                w.write_bool(v)?
+                i += 1u64
+            }
+            let raw: Vec<u8> = w.finish()?
+            let it: BoolIter = PlainNpyView.parse(raw.view_of())?.bool_iter()?
+            let k: u64 = 0u64
+            while k < n_elems {
+                assert it.next()? == .Some(vals[k])
+                k += 1u64
+            }
+        } else {
+            // <c8
+            let w: NpyWriter = NpyWriter.plain(TypeStr.c8_le(), sh.view_of(), fortran)?
+            let res: Vec<f32> = Vec.with_capacity<f32>(n_elems)
+            let ims: Vec<f32> = Vec.with_capacity<f32>(n_elems)
+            let i: u64 = 0u64
+            while i < n_elems {
+                let re: f32 = (t.pick(257u64).to_i32() - 128i32).to_f32() * 0.5f32
+                let im: f32 = (t.pick(257u64).to_i32() - 128i32).to_f32() * 0.5f32
+                res.push(re)
+                ims.push(im)
+                w.write_c8(re, im)?
+                i += 1u64
+            }
+            let raw: Vec<u8> = w.finish()?
+            let it: Complex64Iter = PlainNpyView.parse(raw.view_of())?.c8_iter()?
+            let k: u64 = 0u64
+            while k < n_elems {
+                let .Some((re, im)) = it.next() else { assert false; break }
+                assert re.to_bits() == res[k].to_bits() && im.to_bits() == ims[k].to_bits()
+                k += 1u64
+            }
+        }
+    }
+}
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let completed: u64 = 0u64
+    // 1. Completely arbitrary byte streams
+    for _ in 0u64..48u64 {
+        let len: u64 = t.pick(128u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        let _ = try PlainNpyView.parse(buf.view_of())
+        let _ = try NpyHeader.parse(buf.view_of())
+        let _ = try TypeStr.parse(buf.view_of())
+        completed += 1u64
+    }
+
+    // 2. Magic-prefixed mutated headers targeting the Python dict & dtype parser
+    for _ in 0u64..48u64 {
+        let ver: u8 = (1u64 + t.pick(3u64)).to_u8() // 1, 2, or 3
+        let hlen: u64 = t.pick(80u64)
+        let plen: u64 = t.pick(32u64)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + hlen + plen)
+        b.push_bytes(NPY_MAGIC)
+        b.push_byte(ver)
+        b.push_byte(0u8)
+        if ver == 1u8 {
+            b.push_u16_le(hlen.to_u16())
+        } else {
+            b.push_u32_le(hlen.to_u32())
+        }
+        let alphabet: [u8; 32] = [
+            123u8, 125u8, 91u8, 93u8, 40u8, 41u8, 39u8, 34u8,
+            58u8, 44u8, 92u8, 32u8, 10u8, 60u8, 62u8, 124u8,
+            100u8, 101u8, 115u8, 99u8, 114u8, 102u8, 105u8, 117u8,
+            84u8, 70u8, 48u8, 49u8, 52u8, 56u8, 45u8, 120u8,
+        ]
+        let i: u64 = 0u64
+        while i < hlen {
+            b.push_byte(alphabet[t.pick(32u64)])
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < plen {
+            b.push_byte(t.pick(256u64).to_u8())
+            j += 1u64
+        }
+        let raw: Vec<u8> = b.into_vec()
+        let _ = try PlainNpyView.parse(raw.view_of())
+        let _ = try NpyHeader.parse(raw.view_of())
+        completed += 1u64
+    }
+    assert completed == 96u64
+}

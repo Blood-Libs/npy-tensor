@@ -1,0 +1,14 @@
+/// Pure Blood zero-allocation binary codec for NumPy `.npy` (NEP-1 v1.0, v2.0, v3.0):
+/// Python dict literal header parser, scalar & structured compound DType descriptors
+/// (`<f4`, `>f8`, `<i1..i8`, `>i2..i8`, `<u1..u8`, `>u2..u8`, `|b1`, `<c8`, `<c16`,
+/// `|S<n>`, `<U<n>`, `|V<n>`, `M8`/`m8`, nested records & sub-shapes), C/Fortran
+/// strides & indexing, zero-allocation `PlainNpyView` + streaming typed iterators &
+/// `RecordReader`, and canonical 64-byte-aligned `NpyWriter` (auto v1.0/v2.0/v3.0).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "npy_tensor"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,1253 @@
+/// NumPy `.npy` (NEP-1 v1.0, v2.0, v3.0) header parser, strict Python literal
+/// dictionary validator, `NpyVersion`, `Order`, full `NpyHeader` (arbitrary rank +
+/// structured compound dtypes), and zero-allocation `PlainNpyView` fast-path
+/// (`@derive(Copy)`, scalar dtypes, rank `<= 8`, `@budget(max_heap_allocs: 0)`).
+namespace npy_tensor
+
+/// Required 6-byte NumPy `.npy` magic prefix (`\x93NUMPY`).
+pub const NPY_MAGIC: [u8; 6] = [0x93u8, 0x4Eu8, 0x55u8, 0x4Du8, 0x50u8, 0x59u8]
+
+/// Required NEP-1 data alignment boundary in bytes (`(preamble + header_len) % 64 == 0`).
+pub const NPY_ALIGN: u64 = 64u64
+
+/// Maximum tensor rank supported by the stack-allocated zero-alloc `PlainNpyView`.
+pub const PLAIN_MAX_RANK: u64 = 8u64
+
+/// Maximum recursion depth for nested structured `DType.Record` definitions.
+pub const MAX_DTYPE_DEPTH: u64 = 32u64
+
+// ---------------------------------------------------------------------------
+// NpyVersion & Order
+// ---------------------------------------------------------------------------
+
+/// NumPy `.npy` file format version (`1.0`, `2.0`, or `3.0`).
+@derive(Copy, Eq, Ord, Show)
+pub struct NpyVersion {
+    pub major: u8
+    pub minor: u8
+}
+
+@inline(always)
+pub fn NpyVersion.new(major: u8, minor: u8) -> NpyVersion {
+    NpyVersion { major, minor }
+}
+
+@inline(always)
+pub fn NpyVersion.v1_0() -> NpyVersion { NpyVersion { major: 1u8, minor: 0u8 } }
+
+@inline(always)
+pub fn NpyVersion.v2_0() -> NpyVersion { NpyVersion { major: 2u8, minor: 0u8 } }
+
+@inline(always)
+pub fn NpyVersion.v3_0() -> NpyVersion { NpyVersion { major: 3u8, minor: 0u8 } }
+
+/// True if `v` is one of the NEP-1 specified versions (`1.0`, `2.0`, or `3.0`).
+@inline(always)
+pub fn NpyVersion.is_supported(v: NpyVersion) -> bool {
+    v.minor == 0u8 && (v.major == 1u8 || v.major == 2u8 || v.major == 3u8)
+}
+
+/// Byte count preceding the header dictionary (`10` for v1.0, `12` for v2.0/v3.0).
+@inline(always)
+pub fn NpyVersion.preamble_len(v: NpyVersion) -> u64 {
+    if v.major == 1u8 { 10u64 } else { 12u64 }
+}
+
+/// True if UTF-8 header strings are permitted (`3.0`); `1.0` and `2.0` require ASCII.
+@inline(always)
+pub fn NpyVersion.allows_utf8(v: NpyVersion) -> bool {
+    v.major == 3u8
+}
+
+/// Memory axis layout order (`C` row-major vs `Fortran` column-major).
+@derive(Copy, Eq, Show)
+pub enum Order {
+    /// C-contiguous (row-major): last axis varies fastest (stride 1).
+    C
+    /// Fortran-contiguous (column-major): first axis varies fastest (stride 1).
+    Fortran
+}
+
+@inline(always)
+pub fn Order.from_fortran_bool(fortran_order: bool) -> Order {
+    if fortran_order { .Fortran } else { .C }
+}
+
+@inline(always)
+pub fn Order.is_fortran(o: Order) -> bool {
+    match o {
+        .Fortran => true,
+        .C => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preamble parser (magic + version + header_len + encoding check)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct Preamble {
+    version: NpyVersion
+    header_start: u64
+    data_offset: u64
+}
+
+priv fn parse_preamble(buf: [u8]) -> Preamble fails { NpyError } {
+    let n: u64 = buf.len()
+    if n < 8u64 {
+        fail .Truncated { needed: 8u64, available: n }
+    }
+    if buf[0u64] != 0x93u8 || buf[1u64] != 0x4Eu8 || buf[2u64] != 0x55u8
+        || buf[3u64] != 0x4Du8 || buf[4u64] != 0x50u8 || buf[5u64] != 0x59u8
+    {
+        fail .InvalidMagic {
+            b0: buf[0u64],
+            b1: buf[1u64],
+            b2: buf[2u64],
+            b3: buf[3u64],
+            b4: buf[4u64],
+            b5: buf[5u64],
+        }
+    }
+    let version: NpyVersion = NpyVersion.new(buf[6u64], buf[7u64])
+    if !version.is_supported() {
+        fail .UnsupportedVersion { major: version.major, minor: version.minor }
+    }
+
+    let header_start: u64 = version.preamble_len()
+    if n < header_start {
+        fail .Truncated { needed: header_start, available: n }
+    }
+
+    let header_len: u64 = if version.major == 1u8 {
+        std.bytes.load_u16_le(buf, 8u64).to_u64()
+    } else {
+        std.bytes.load_u32_le(buf, 8u64).to_u64()
+    }
+
+    let data_offset: u64 = checked_add_u64(header_start, header_len)?
+    if data_offset > n {
+        fail .Truncated { needed: data_offset, available: n }
+    }
+
+    // Validate header encoding per NEP-1: ASCII for v1.0/v2.0, UTF-8 for v3.0.
+    let hdr_bytes: [u8] = buf[header_start..data_offset]
+    if version.allows_utf8() {
+        std.bytes.validate_utf8(hdr_bytes) catch {
+            std.Malformed { .. } => fail .InvalidHeaderEncoding { offset: header_start },
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < header_len {
+            if hdr_bytes[i] >= 0x80u8 {
+                fail .InvalidHeaderEncoding { offset: header_start + i }
+            }
+            i += 1u64
+        }
+    }
+
+    Preamble { version, header_start, data_offset }
+}
+
+// ---------------------------------------------------------------------------
+// Strict Python Literal Scanner (`@derive(Copy)`, zero-alloc core)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct PyScanner {
+    src: [u8]
+    pos: u64
+    base: u64
+}
+
+@inline(always)
+priv fn PyScanner.new(src: [u8], base: u64) -> PyScanner from { src } {
+    PyScanner { src, pos: 0u64, base }
+}
+
+@inline(always)
+priv fn PyScanner.abs_offset(s: PyScanner) -> u64 {
+    s.base + s.pos
+}
+
+@inline(always)
+priv fn is_py_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@inline(always)
+priv fn is_ident_cont(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+@inline(always)
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+priv fn PyScanner.skip_ws(mut s: PyScanner) {
+    let n: u64 = s.src.len()
+    while s.pos < n && is_py_ws(s.src[s.pos]) {
+        s.pos += 1u64
+    }
+}
+
+@inline(always)
+priv fn PyScanner.expect_byte(mut s: PyScanner, expected: u8) fails { NpyError } {
+    s.skip_ws()
+    if s.pos >= s.src.len() {
+        fail .MalformedHeader { offset: s.abs_offset() }
+    }
+    let b: u8 = s.src[s.pos]
+    if b != expected {
+        fail .UnexpectedToken { offset: s.abs_offset(), found: b }
+    }
+    s.pos += 1u64
+}
+
+/// Encode a Unicode scalar value `cp` into `out` (1..=4 UTF-8 bytes).
+priv fn encode_utf8_fixed(cp: u32, mut out: [u8; 64], len: u64, off: u64) -> u64 fails { NpyError } {
+    if cp > 0x10_FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        fail .InvalidEscape { offset: off }
+    }
+    if cp <= 0x7Fu32 {
+        if len >= 64u64 { fail .MalformedHeader { offset: off } }
+        out[len] = cp.to_u8()
+        return len + 1u64
+    } else if cp <= 0x7FFu32 {
+        if len + 2u64 > 64u64 { fail .MalformedHeader { offset: off } }
+        out[len] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        out[len + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        return len + 2u64
+    } else if cp <= 0xFFFFu32 {
+        if len + 3u64 > 64u64 { fail .MalformedHeader { offset: off } }
+        out[len] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        out[len + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        out[len + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        return len + 3u64
+    } else {
+        if len + 4u64 > 64u64 { fail .MalformedHeader { offset: off } }
+        out[len] = (0xF0u32 | (cp >> 18u32)).to_u8()
+        out[len + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+        out[len + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        out[len + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        return len + 4u64
+    }
+}
+
+priv fn encode_utf8_bytes(cp: u32, mut out: std.bytes.Bytes, off: u64) fails { NpyError } {
+    if cp > 0x10_FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        fail .InvalidEscape { offset: off }
+    }
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn PyScanner.read_hex_u32(mut s: PyScanner, digits: u64, esc_off: u64) -> u32 fails { NpyError } {
+    if s.src.len() - s.pos < digits {
+        fail .InvalidEscape { offset: esc_off }
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < digits {
+        let d: u8 = match hex_val(s.src[s.pos + i]) {
+            .Some(v) => v,
+            .None => fail .InvalidEscape { offset: esc_off },
+        }
+        val = (val << 4u32) | d.to_u32()
+        i += 1u64
+    }
+    s.pos += digits
+    val
+}
+
+/// Zero-allocation Python string literal parser writing decoded bytes into a 64-byte stack buffer.
+priv fn PyScanner.read_str_fixed(mut s: PyScanner, mut out: [u8; 64]) -> u64 fails { NpyError } {
+    s.skip_ws()
+    let n: u64 = s.src.len()
+    if s.pos >= n {
+        fail .MalformedHeader { offset: s.abs_offset() }
+    }
+    // Optional Python `u'...'` / `U"..."` prefix
+    if (s.src[s.pos] == 117u8 || s.src[s.pos] == 85u8) && s.pos + 1u64 < n
+        && (s.src[s.pos + 1u64] == 39u8 || s.src[s.pos + 1u64] == 34u8)
+    {
+        s.pos += 1u64
+    }
+    let quote: u8 = s.src[s.pos]
+    if quote != 39u8 && quote != 34u8 {
+        fail .UnexpectedToken { offset: s.abs_offset(), found: quote }
+    }
+    let start_off: u64 = s.abs_offset()
+    s.pos += 1u64
+    let len: u64 = 0u64
+
+    while s.pos < n {
+        let b: u8 = s.src[s.pos]
+        if b == quote {
+            s.pos += 1u64
+            return len
+        }
+        if b == 10u8 || b == 13u8 {
+            fail .UnterminatedString { offset: start_off }
+        }
+        if b == 92u8 { // '\\'
+            let esc_off: u64 = s.abs_offset()
+            s.pos += 1u64
+            if s.pos >= n {
+                fail .UnterminatedString { offset: start_off }
+            }
+            let e: u8 = s.src[s.pos]
+            s.pos += 1u64
+            if e == 10u8 {
+                // Line continuation `\<LF>`
+            } else if e == 13u8 {
+                // Line continuation `\<CR>` or `\<CR><LF>`
+                if s.pos < n && s.src[s.pos] == 10u8 {
+                    s.pos += 1u64
+                }
+            } else if e == 120u8 { // '\xNN'
+                let v: u32 = s.read_hex_u32(2u64, esc_off)?
+                if len >= 64u64 { fail .MalformedHeader { offset: esc_off } }
+                out[len] = v.to_u8()
+                len += 1u64
+            } else if e == 117u8 { // '\uNNNN'
+                let cp: u32 = s.read_hex_u32(4u64, esc_off)?
+                len = encode_utf8_fixed(cp, mut out, len, esc_off)?
+            } else if e == 85u8 { // '\UNNNNNNNN'
+                let cp: u32 = s.read_hex_u32(8u64, esc_off)?
+                len = encode_utf8_fixed(cp, mut out, len, esc_off)?
+            } else if e >= 48u8 && e <= 55u8 { // Octal '\0'..'\377'
+                let ov: u32 = (e - 48u8).to_u32()
+                let od: u64 = 0u64
+                while od < 2u64 && s.pos < n && s.src[s.pos] >= 48u8 && s.src[s.pos] <= 55u8 {
+                    ov = ov * 8u32 + (s.src[s.pos] - 48u8).to_u32()
+                    s.pos += 1u64
+                    od += 1u64
+                }
+                if ov > 255u32 { fail .InvalidEscape { offset: esc_off } }
+                if len >= 64u64 { fail .MalformedHeader { offset: esc_off } }
+                out[len] = ov.to_u8()
+                len += 1u64
+            } else {
+                let decoded: u8 = match e {
+                    92u8 => 92u8,   // '\\'
+                    39u8 => 39u8,   // '\''
+                    34u8 => 34u8,   // '\"'
+                    110u8 => 10u8,  // '\n'
+                    114u8 => 13u8,  // '\r'
+                    116u8 => 9u8,   // '\t'
+                    98u8 => 8u8,    // '\b'
+                    102u8 => 12u8,  // '\f'
+                    118u8 => 11u8,  // '\v'
+                    97u8 => 7u8,    // '\a'
+                    _ => fail .InvalidEscape { offset: esc_off },
+                }
+                if len >= 64u64 { fail .MalformedHeader { offset: esc_off } }
+                out[len] = decoded
+                len += 1u64
+            }
+        } else {
+            if len >= 64u64 { fail .MalformedHeader { offset: s.abs_offset() } }
+            out[len] = b
+            len += 1u64
+            s.pos += 1u64
+        }
+    }
+    fail .UnterminatedString { offset: start_off }
+}
+
+/// Owned Python string literal parser supporting arbitrary length and full UTF-8 escapes.
+priv fn PyScanner.read_str_owned(mut s: PyScanner) -> str fails { NpyError } {
+    s.skip_ws()
+    let n: u64 = s.src.len()
+    if s.pos >= n {
+        fail .MalformedHeader { offset: s.abs_offset() }
+    }
+    if (s.src[s.pos] == 117u8 || s.src[s.pos] == 85u8) && s.pos + 1u64 < n
+        && (s.src[s.pos + 1u64] == 39u8 || s.src[s.pos + 1u64] == 34u8)
+    {
+        s.pos += 1u64
+    }
+    let quote: u8 = s.src[s.pos]
+    if quote != 39u8 && quote != 34u8 {
+        fail .UnexpectedToken { offset: s.abs_offset(), found: quote }
+    }
+    let start_off: u64 = s.abs_offset()
+    s.pos += 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+
+    while s.pos < n {
+        let b: u8 = s.src[s.pos]
+        if b == quote {
+            s.pos += 1u64
+            let res: str = out.into_str() catch {
+                std.Malformed { .. } => fail .InvalidHeaderEncoding { offset: start_off },
+            }
+            return res
+        }
+        if b == 10u8 || b == 13u8 {
+            fail .UnterminatedString { offset: start_off }
+        }
+        if b == 92u8 { // '\\'
+            let esc_off: u64 = s.abs_offset()
+            s.pos += 1u64
+            if s.pos >= n {
+                fail .UnterminatedString { offset: start_off }
+            }
+            let e: u8 = s.src[s.pos]
+            s.pos += 1u64
+            if e == 10u8 {
+                // line continuation
+            } else if e == 13u8 {
+                if s.pos < n && s.src[s.pos] == 10u8 {
+                    s.pos += 1u64
+                }
+            } else if e == 120u8 { // '\xNN' -> Python Unicode code point U+0000..U+00FF
+                let v: u32 = s.read_hex_u32(2u64, esc_off)?
+                encode_utf8_bytes(v, mut out, esc_off)?
+            } else if e == 117u8 { // '\uNNNN'
+                let cp: u32 = s.read_hex_u32(4u64, esc_off)?
+                encode_utf8_bytes(cp, mut out, esc_off)?
+            } else if e == 85u8 { // '\UNNNNNNNN'
+                let cp: u32 = s.read_hex_u32(8u64, esc_off)?
+                encode_utf8_bytes(cp, mut out, esc_off)?
+            } else if e >= 48u8 && e <= 55u8 { // Octal '\0'..'\377'
+                let ov: u32 = (e - 48u8).to_u32()
+                let od: u64 = 0u64
+                while od < 2u64 && s.pos < n && s.src[s.pos] >= 48u8 && s.src[s.pos] <= 55u8 {
+                    ov = ov * 8u32 + (s.src[s.pos] - 48u8).to_u32()
+                    s.pos += 1u64
+                    od += 1u64
+                }
+                if ov > 255u32 { fail .InvalidEscape { offset: esc_off } }
+                encode_utf8_bytes(ov, mut out, esc_off)?
+            } else {
+                let decoded: u8 = match e {
+                    92u8 => 92u8,
+                    39u8 => 39u8,
+                    34u8 => 34u8,
+                    110u8 => 10u8,
+                    114u8 => 13u8,
+                    116u8 => 9u8,
+                    98u8 => 8u8,
+                    102u8 => 12u8,
+                    118u8 => 11u8,
+                    97u8 => 7u8,
+                    _ => fail .InvalidEscape { offset: esc_off },
+                }
+                out.push_byte(decoded)
+            }
+        } else {
+            out.push_byte(b)
+            s.pos += 1u64
+        }
+    }
+    fail .UnterminatedString { offset: start_off }
+}
+
+/// Parse strict Python boolean literal `True` or `False` (zero-alloc).
+priv fn PyScanner.read_bool(mut s: PyScanner) -> bool fails { NpyError } {
+    s.skip_ws()
+    let n: u64 = s.src.len()
+    let rem: u64 = n - s.pos
+    if rem >= 4u64
+        && s.src[s.pos] == 84u8 && s.src[s.pos + 1u64] == 114u8
+        && s.src[s.pos + 2u64] == 117u8 && s.src[s.pos + 3u64] == 101u8
+    {
+        if rem == 4u64 || !is_ident_cont(s.src[s.pos + 4u64]) {
+            s.pos += 4u64
+            return true
+        }
+    }
+    if rem >= 5u64
+        && s.src[s.pos] == 70u8 && s.src[s.pos + 1u64] == 97u8
+        && s.src[s.pos + 2u64] == 108u8 && s.src[s.pos + 3u64] == 115u8
+        && s.src[s.pos + 4u64] == 101u8
+    {
+        if rem == 5u64 || !is_ident_cont(s.src[s.pos + 5u64]) {
+            s.pos += 5u64
+            return false
+        }
+    }
+    fail .MalformedHeader { offset: s.abs_offset() }
+}
+
+/// Parse non-negative Python decimal integer dimension (`0..=u64.MAX`, zero-alloc).
+priv fn PyScanner.read_u64_dim(mut s: PyScanner) -> u64 fails { NpyError } {
+    s.skip_ws()
+    let n: u64 = s.src.len()
+    let start_off: u64 = s.abs_offset()
+    if s.pos >= n {
+        fail .InvalidShapeValue { offset: start_off }
+    }
+    let first: u8 = s.src[s.pos]
+    if first < 48u8 || first > 57u8 {
+        fail .InvalidShapeValue { offset: start_off }
+    }
+    let val: u64 = 0u64
+    while s.pos < n && s.src[s.pos] >= 48u8 && s.src[s.pos] <= 57u8 {
+        let d: u64 = (s.src[s.pos] - 48u8).to_u64()
+        if val > std.u64.MAX / 10u64 {
+            fail .InvalidShapeValue { offset: start_off }
+        }
+        let mul10: u64 = val * 10u64
+        if d > std.u64.MAX - mul10 {
+            fail .InvalidShapeValue { offset: start_off }
+        }
+        val = mul10 + d
+        s.pos += 1u64
+    }
+    // Reject floats (`10.5`) or identifiers (`10x`) attached directly to digits
+    if s.pos < n && (is_ident_cont(s.src[s.pos]) || s.src[s.pos] == 46u8) {
+        fail .InvalidShapeValue { offset: s.abs_offset() }
+    }
+    val
+}
+
+/// Zero-allocation shape parser into fixed `[u64; 8]`, returning `ndim` (`0..=8`).
+/// Accepts Python tuple `()`, `(d,)`, `(d0, d1)` / `(d0, d1,)` and list `[...]`.
+/// Rejects parenthesized non-tuple `(d)` lacking a trailing comma.
+priv fn PyScanner.read_shape_fixed(mut s: PyScanner, mut out: [u64; 8]) -> u8 fails { NpyError } {
+    s.skip_ws()
+    let n: u64 = s.src.len()
+    if s.pos >= n {
+        fail .MalformedHeader { offset: s.abs_offset() }
+    }
+    let open: u8 = s.src[s.pos]
+    let close: u8 = if open == 40u8 {
+        41u8 // '(' -> ')'
+    } else if open == 91u8 {
+        93u8 // '[' -> ']'
+    } else {
+        fail .UnexpectedToken { offset: s.abs_offset(), found: open }
+    }
+    let is_tuple: bool = open == 40u8
+    s.pos += 1u64
+
+    s.skip_ws()
+    if s.pos < n && s.src[s.pos] == close {
+        s.pos += 1u64
+        return 0u8
+    }
+
+    let count: u64 = 0u64
+    let saw_comma: bool = false
+    loop {
+        let dim: u64 = s.read_u64_dim()?
+        if count >= PLAIN_MAX_RANK {
+            fail .ShapeRankExceeded { rank: count + 1u64, max_rank: PLAIN_MAX_RANK }
+        }
+        out[count] = dim
+        count += 1u64
+
+        s.skip_ws()
+        if s.pos >= n {
+            fail .MalformedHeader { offset: s.abs_offset() }
+        }
+        let sep: u8 = s.src[s.pos]
+        if sep == 44u8 { // ','
+            saw_comma = true
+            s.pos += 1u64
+            s.skip_ws()
+            if s.pos < n && s.src[s.pos] == close {
+                s.pos += 1u64
+                break
+            }
+        } else if sep == close {
+            if is_tuple && count == 1u64 && !saw_comma {
+                fail .MalformedHeader { offset: s.abs_offset() }
+            }
+            s.pos += 1u64
+            break
+        } else {
+            fail .UnexpectedToken { offset: s.abs_offset(), found: sep }
+        }
+    }
+
+    count.to_u8()
+}
+
+/// Arbitrary-rank shape parser returning `Vec<u64>`.
+priv fn PyScanner.read_shape_vec(mut s: PyScanner) -> Vec<u64> fails { NpyError } {
+    s.skip_ws()
+    let n: u64 = s.src.len()
+    if s.pos >= n {
+        fail .MalformedHeader { offset: s.abs_offset() }
+    }
+    let open: u8 = s.src[s.pos]
+    let close: u8 = if open == 40u8 {
+        41u8
+    } else if open == 91u8 {
+        93u8
+    } else {
+        fail .UnexpectedToken { offset: s.abs_offset(), found: open }
+    }
+    let is_tuple: bool = open == 40u8
+    s.pos += 1u64
+
+    let dims: Vec<u64> = []
+    s.skip_ws()
+    if s.pos < n && s.src[s.pos] == close {
+        s.pos += 1u64
+        return dims
+    }
+
+    let saw_comma: bool = false
+    loop {
+        let dim: u64 = s.read_u64_dim()?
+        dims.push(dim)
+
+        s.skip_ws()
+        if s.pos >= n {
+            fail .MalformedHeader { offset: s.abs_offset() }
+        }
+        let sep: u8 = s.src[s.pos]
+        if sep == 44u8 {
+            saw_comma = true
+            s.pos += 1u64
+            s.skip_ws()
+            if s.pos < n && s.src[s.pos] == close {
+                s.pos += 1u64
+                break
+            }
+        } else if sep == close {
+            if is_tuple && dims.len() == 1u64 && !saw_comma {
+                fail .MalformedHeader { offset: s.abs_offset() }
+            }
+            s.pos += 1u64
+            break
+        } else {
+            fail .UnexpectedToken { offset: s.abs_offset(), found: sep }
+        }
+    }
+
+    dims
+}
+
+/// Parse a `DType` expression (scalar string or recursive structured field list `[...]`).
+priv fn PyScanner.read_dtype(mut s: PyScanner, depth: u64) -> DType fails { NpyError } {
+    if depth > MAX_DTYPE_DEPTH {
+        fail .NestingDepthExceeded { depth }
+    }
+    s.skip_ws()
+    let n: u64 = s.src.len()
+    if s.pos >= n {
+        fail .MalformedHeader { offset: s.abs_offset() }
+    }
+    let b: u8 = s.src[s.pos]
+    if b == 91u8 { // '[' -> structured DType.Record
+        s.pos += 1u64
+        let fields: Vec<Field> = []
+        s.skip_ws()
+        if s.pos < n && s.src[s.pos] == 93u8 { // ']'
+            s.pos += 1u64
+            return .Record(move fields)
+        }
+        loop {
+            let field: Field = s.read_field(depth + 1u64)?
+            fields.push(move field)
+            s.skip_ws()
+            if s.pos >= n {
+                fail .MalformedHeader { offset: s.abs_offset() }
+            }
+            let sep: u8 = s.src[s.pos]
+            if sep == 44u8 { // ','
+                s.pos += 1u64
+                s.skip_ws()
+                if s.pos < n && s.src[s.pos] == 93u8 {
+                    s.pos += 1u64
+                    break
+                }
+            } else if sep == 93u8 { // ']'
+                s.pos += 1u64
+                break
+            } else {
+                fail .UnexpectedToken { offset: s.abs_offset(), found: sep }
+            }
+        }
+        return .Record(move fields)
+    }
+
+    // Scalar TypeStr literal
+    let buf: [u8; 64] = [0u8; 64]
+    let slen: u64 = s.read_str_fixed(mut buf)?
+    let ts: TypeStr = TypeStr.parse(buf[0u64..slen])?
+    .Plain(ts)
+}
+
+/// Parse a single structured field tuple/list: `('name', descr)` or `('name', descr, shape)`.
+priv fn PyScanner.read_field(mut s: PyScanner, depth: u64) -> Field fails { NpyError } {
+    s.skip_ws()
+    let n: u64 = s.src.len()
+    let start_off: u64 = s.abs_offset()
+    if s.pos >= n {
+        fail .InvalidFieldSpec { offset: start_off }
+    }
+    let open: u8 = s.src[s.pos]
+    let close: u8 = if open == 40u8 {
+        41u8 // '(' -> ')'
+    } else if open == 91u8 {
+        93u8 // '[' -> ']'
+    } else {
+        fail .InvalidFieldSpec { offset: start_off }
+    }
+    s.pos += 1u64
+
+    // Item 0: field name string
+    let name: str = s.read_str_owned()?
+
+    // Mandatory comma before Item 1
+    s.skip_ws()
+    if s.pos >= n || s.src[s.pos] != 44u8 {
+        fail .InvalidFieldSpec { offset: s.abs_offset() }
+    }
+    s.pos += 1u64
+
+    // Reject 1-element `('name',)`
+    s.skip_ws()
+    if s.pos >= n || s.src[s.pos] == close {
+        fail .InvalidFieldSpec { offset: s.abs_offset() }
+    }
+
+    // Item 1: nested dtype
+    let dtype: DType = s.read_dtype(depth)?
+
+    // Optional comma + optional Item 2 (sub-shape)
+    s.skip_ws()
+    if s.pos >= n {
+        fail .InvalidFieldSpec { offset: s.abs_offset() }
+    }
+    let b: u8 = s.src[s.pos]
+    if b == close {
+        s.pos += 1u64
+        return Field { name: move name, dtype: move dtype, shape: [] }
+    }
+    if b != 44u8 {
+        fail .InvalidFieldSpec { offset: s.abs_offset() }
+    }
+    s.pos += 1u64
+
+    s.skip_ws()
+    if s.pos >= n {
+        fail .InvalidFieldSpec { offset: s.abs_offset() }
+    }
+    if s.src[s.pos] == close {
+        s.pos += 1u64
+        return Field { name: move name, dtype: move dtype, shape: [] }
+    }
+
+    // Item 2: sub-shape tuple or list
+    let shape: Vec<u64> = s.read_shape_vec()?
+    s.skip_ws()
+    if s.pos < n && s.src[s.pos] == 44u8 {
+        s.pos += 1u64
+        s.skip_ws()
+    }
+    if s.pos >= n || s.src[s.pos] != close {
+        fail .InvalidFieldSpec { offset: s.abs_offset() }
+    }
+    s.pos += 1u64
+    Field { name: move name, dtype: move dtype, shape: move shape }
+}
+
+/// Classify a decoded dictionary key (`0` = descr, `1` = fortran_order, `2` = shape).
+priv fn classify_header_key(key: [u8], off: u64) -> u8 fails { NpyError } {
+    if std.bytes.eq(key, "descr") {
+        0u8
+    } else if std.bytes.eq(key, "fortran_order") {
+        1u8
+    } else if std.bytes.eq(key, "shape") {
+        2u8
+    } else {
+        fail .UnknownKey { offset: off }
+    }
+}
+
+/// Parse a standalone Python `DType` literal expression (e.g. `"'<f4'"` or `"[('x', '<f4')]"`).
+pub fn DType.parse_descr(source: [u8]) -> DType fails { NpyError } {
+    let s: PyScanner = PyScanner.new(source, 0u64)
+    let dt: DType = s.read_dtype(0u64)?
+    s.skip_ws()
+    if s.pos != source.len() {
+        fail .UnexpectedToken { offset: s.pos, found: source[s.pos] }
+    }
+    dt
+}
+
+// ---------------------------------------------------------------------------
+// Indexing & Strides Helpers (C-order & Fortran-order)
+// ---------------------------------------------------------------------------
+
+/// Compute flat element index for C-order (row-major) coordinates, validating rank & bounds.
+pub fn index_flat_c(shape: [u64], coords: [u64]) -> u64 fails { NpyError } {
+    let ndim: u64 = shape.len()
+    if coords.len() != ndim {
+        fail .CoordsRankMismatch { expected: ndim, actual: coords.len() }
+    }
+    let idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ndim {
+        let dim: u64 = shape[i]
+        let c: u64 = coords[i]
+        if c >= dim {
+            fail .CoordOutOfBounds { axis: i, coord: c, dim }
+        }
+        idx = checked_mul_u64(idx, dim)?
+        idx = checked_add_u64(idx, c)?
+        i += 1u64
+    }
+    idx
+}
+
+/// Compute flat element index for Fortran-order (column-major) coordinates, validating rank & bounds.
+pub fn index_flat_fortran(shape: [u64], coords: [u64]) -> u64 fails { NpyError } {
+    let ndim: u64 = shape.len()
+    if coords.len() != ndim {
+        fail .CoordsRankMismatch { expected: ndim, actual: coords.len() }
+    }
+    let idx: u64 = 0u64
+    let stride: u64 = 1u64
+    let i: u64 = 0u64
+    while i < ndim {
+        let dim: u64 = shape[i]
+        let c: u64 = coords[i]
+        if c >= dim {
+            fail .CoordOutOfBounds { axis: i, coord: c, dim }
+        }
+        let term: u64 = checked_mul_u64(c, stride)?
+        idx = checked_add_u64(idx, term)?
+        stride = checked_mul_u64(stride, dim)?
+        i += 1u64
+    }
+    idx
+}
+
+/// Compute flat element index for `coords` given `shape` and `fortran_order`.
+@inline(always)
+pub fn index_flat(shape: [u64], fortran_order: bool, coords: [u64]) -> u64 fails { NpyError } {
+    if fortran_order {
+        index_flat_fortran(shape, coords)?
+    } else {
+        index_flat_c(shape, coords)?
+    }
+}
+
+/// Compute element strides for `shape` and `fortran_order` (matching `npyz::NpyHeader::strides`).
+pub fn compute_strides(shape: [u64], fortran_order: bool) -> Vec<u64> fails { NpyError } {
+    let ndim: u64 = shape.len()
+    let out: Vec<u64> = Vec.with_capacity<u64>(ndim)
+    let k: u64 = 0u64
+    while k < ndim {
+        out.push(0u64)
+        k += 1u64
+    }
+    if ndim == 0u64 {
+        return out
+    }
+    if fortran_order {
+        let acc: u64 = 1u64
+        let i: u64 = 0u64
+        while i < ndim {
+            out[i] = acc
+            acc = checked_mul_u64(acc, shape[i])?
+            i += 1u64
+        }
+    } else {
+        let acc: u64 = 1u64
+        let i: u64 = ndim
+        while i > 0u64 {
+            i -= 1u64
+            out[i] = acc
+            acc = checked_mul_u64(acc, shape[i])?
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Full Owned NpyHeader (arbitrary rank + scalar & structured DType)
+// ---------------------------------------------------------------------------
+
+/// Full parsed `.npy` file header supporting arbitrary rank and structured compound dtypes.
+@derive(Eq, Show)
+pub struct NpyHeader {
+    pub version: NpyVersion
+    pub dtype: DType
+    pub fortran_order: bool
+    pub shape: Vec<u64>
+    pub data_offset: u64
+    pub data_len: u64
+    pub element_count: u64
+}
+
+/// Parse and validate a `.npy` header without requiring the full array payload to be present
+/// in `buf` (still computes checked `element_count` and expected `data_len`).
+pub fn NpyHeader.parse_header_only(buf: [u8]) -> NpyHeader fails { NpyError } {
+    let pre: Preamble = parse_preamble(buf)?
+    let hdr_bytes: [u8] = buf[pre.header_start..pre.data_offset]
+    let s: PyScanner = PyScanner.new(hdr_bytes, pre.header_start)
+
+    s.expect_byte(123u8)? // '{'
+
+    let has_descr: bool = false
+    let has_order: bool = false
+    let has_shape: bool = false
+
+    let dtype: DType = .Plain(TypeStr.u8())
+    let fortran_order: bool = false
+    let shape: Vec<u64> = []
+
+    s.skip_ws()
+    if s.pos < hdr_bytes.len() && hdr_bytes[s.pos] == 125u8 { // '{}' empty dict
+        fail .MissingDescr
+    }
+
+    let key_buf: [u8; 64] = [0u8; 64]
+    loop {
+        s.skip_ws()
+        let key_off: u64 = s.abs_offset()
+        let klen: u64 = s.read_str_fixed(mut key_buf)?
+        let kind_id: u8 = classify_header_key(key_buf[0u64..klen], key_off)?
+        s.expect_byte(58u8)? // ':'
+
+        if kind_id == 0u8 {
+            if has_descr { fail .DuplicateKey { offset: key_off } }
+            dtype = s.read_dtype(0u64)?
+            has_descr = true
+        } else if kind_id == 1u8 {
+            if has_order { fail .DuplicateKey { offset: key_off } }
+            fortran_order = s.read_bool()?
+            has_order = true
+        } else {
+            if has_shape { fail .DuplicateKey { offset: key_off } }
+            shape = s.read_shape_vec()?
+            has_shape = true
+        }
+
+        s.skip_ws()
+        if s.pos >= hdr_bytes.len() {
+            fail .MalformedHeader { offset: s.abs_offset() }
+        }
+        let sep: u8 = hdr_bytes[s.pos]
+        if sep == 44u8 { // ','
+            s.pos += 1u64
+            s.skip_ws()
+            if s.pos < hdr_bytes.len() && hdr_bytes[s.pos] == 125u8 {
+                s.pos += 1u64
+                break
+            }
+        } else if sep == 125u8 { // '}'
+            s.pos += 1u64
+            break
+        } else {
+            fail .UnexpectedToken { offset: s.abs_offset(), found: sep }
+        }
+    }
+
+    // Only ASCII whitespace allowed after closing `}` up to end of header block
+    s.skip_ws()
+    if s.pos != hdr_bytes.len() {
+        fail .UnexpectedToken { offset: s.abs_offset(), found: hdr_bytes[s.pos] }
+    }
+
+    if !has_descr { fail .MissingDescr }
+    if !has_order { fail .MissingFortranOrder }
+    if !has_shape { fail .MissingShape }
+
+    let element_count: u64 = checked_shape_product(shape.view_of())?
+    let data_len: u64 = if dtype.uses_object() {
+        buf.len() - pre.data_offset
+    } else {
+        let ib: u64 = dtype.item_bytes()?
+        checked_mul_u64(element_count, ib)?
+    }
+
+    NpyHeader {
+        version: pre.version,
+        dtype: move dtype,
+        fortran_order,
+        shape: move shape,
+        data_offset: pre.data_offset,
+        data_len,
+        element_count,
+    }
+}
+
+/// Parse a complete `.npy` header from `buf` and verify that at least `data_len` payload
+/// bytes are available after `data_offset`.
+pub fn NpyHeader.parse(buf: [u8]) -> NpyHeader fails { NpyError } {
+    let hdr: NpyHeader = NpyHeader.parse_header_only(buf)?
+    let avail: u64 = buf.len() - hdr.data_offset
+    if avail < hdr.data_len {
+        fail .DataLengthMismatch { expected: hdr.data_len, available: avail }
+    }
+    hdr
+}
+
+/// Memory order (`Order.C` or `Order.Fortran`).
+@inline(always)
+pub fn NpyHeader.order(h: NpyHeader) -> Order {
+    Order.from_fortran_bool(h.fortran_order)
+}
+
+/// Number of tensor axes (`shape.len()`).
+@inline(always)
+pub fn NpyHeader.ndim(h: NpyHeader) -> u64 {
+    h.shape.len()
+}
+
+/// Fixed wire byte width per element.
+@inline(always)
+pub fn NpyHeader.item_bytes(h: NpyHeader) -> u64 fails { NpyError } {
+    h.dtype.item_bytes()?
+}
+
+/// Borrow the exact `[data_offset .. data_offset + data_len]` payload slice from `file_bytes`.
+pub fn NpyHeader.data_slice(h: NpyHeader, file_bytes: [u8]) -> [u8] from { file_bytes } fails { NpyError } {
+    let end: u64 = checked_add_u64(h.data_offset, h.data_len)?
+    if end > file_bytes.len() {
+        let avail: u64 = if file_bytes.len() >= h.data_offset {
+            file_bytes.len() - h.data_offset
+        } else {
+            0u64
+        }
+        fail .DataLengthMismatch { expected: h.data_len, available: avail }
+    }
+    file_bytes[h.data_offset..end]
+}
+
+/// Element strides along each axis (`Order.C` or `Order.Fortran`).
+pub fn NpyHeader.strides(h: NpyHeader) -> Vec<u64> fails { NpyError } {
+    compute_strides(h.shape.view_of(), h.fortran_order)?
+}
+
+/// Byte strides along each axis (`element_stride * item_bytes`).
+pub fn NpyHeader.byte_strides(h: NpyHeader) -> Vec<u64> fails { NpyError } {
+    let ib: u64 = h.dtype.item_bytes()?
+    let es: Vec<u64> = compute_strides(h.shape.view_of(), h.fortran_order)?
+    let i: u64 = 0u64
+    while i < es.len() {
+        es[i] = checked_mul_u64(es[i], ib)?
+        i += 1u64
+    }
+    es
+}
+
+/// Flat element index for multi-dimensional `coords` respecting `h.fortran_order`.
+pub fn NpyHeader.index_flat(h: NpyHeader, coords: [u64]) -> u64 fails { NpyError } {
+    index_flat(h.shape.view_of(), h.fortran_order, coords)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Fast-Path: PlainNpyView (`@derive(Copy)`, rank <= 8)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed view over a scalar `.npy` array with rank `<= 8`.
+///
+/// Parses magic, version (`1.0`/`2.0`/`3.0`), encoding, Python dict header, `TypeStr`,
+/// checked shape product, and payload bounds in **0 heap allocations** (`@derive(Copy)`).
+@derive(Copy, Eq)
+pub struct PlainNpyView {
+    pub version: NpyVersion
+    pub type_str: TypeStr
+    pub fortran_order: bool
+    pub ndim: u8
+    pub shape: [u64; 8]
+    pub element_count: u64
+    pub data_offset: u64
+    pub data: [u8]
+}
+
+/// Parse a scalar `.npy` file (rank `<= 8`) directly into a zero-alloc `PlainNpyView`.
+///
+/// Fails with `NotPlainDType` on structured arrays or `ShapeRankExceeded` if `ndim > 8`,
+/// both without performing any heap allocations.
+pub fn PlainNpyView.parse(buf: [u8]) -> PlainNpyView from { buf } fails { NpyError } {
+    let pre: Preamble = parse_preamble(buf)?
+    let hdr_bytes: [u8] = buf[pre.header_start..pre.data_offset]
+    let s: PyScanner = PyScanner.new(hdr_bytes, pre.header_start)
+
+    s.expect_byte(123u8)? // '{'
+
+    let has_descr: bool = false
+    let has_order: bool = false
+    let has_shape: bool = false
+
+    let type_str: TypeStr = TypeStr.u8()
+    let fortran_order: bool = false
+    let ndim: u8 = 0u8
+    let shape: [u64; 8] = [0u64; 8]
+
+    s.skip_ws()
+    if s.pos < hdr_bytes.len() && hdr_bytes[s.pos] == 125u8 {
+        fail .MissingDescr
+    }
+
+    let tmp_buf: [u8; 64] = [0u8; 64]
+    loop {
+        s.skip_ws()
+        let key_off: u64 = s.abs_offset()
+        let klen: u64 = s.read_str_fixed(mut tmp_buf)?
+        let kind_id: u8 = classify_header_key(tmp_buf[0u64..klen], key_off)?
+        s.expect_byte(58u8)? // ':'
+
+        if kind_id == 0u8 {
+            if has_descr { fail .DuplicateKey { offset: key_off } }
+            s.skip_ws()
+            if s.pos < hdr_bytes.len() && hdr_bytes[s.pos] == 91u8 { // '['
+                fail .NotPlainDType
+            }
+            let dlen: u64 = s.read_str_fixed(mut tmp_buf)?
+            type_str = TypeStr.parse(tmp_buf[0u64..dlen])?
+            has_descr = true
+        } else if kind_id == 1u8 {
+            if has_order { fail .DuplicateKey { offset: key_off } }
+            fortran_order = s.read_bool()?
+            has_order = true
+        } else {
+            if has_shape { fail .DuplicateKey { offset: key_off } }
+            ndim = s.read_shape_fixed(mut shape)?
+            has_shape = true
+        }
+
+        s.skip_ws()
+        if s.pos >= hdr_bytes.len() {
+            fail .MalformedHeader { offset: s.abs_offset() }
+        }
+        let sep: u8 = hdr_bytes[s.pos]
+        if sep == 44u8 {
+            s.pos += 1u64
+            s.skip_ws()
+            if s.pos < hdr_bytes.len() && hdr_bytes[s.pos] == 125u8 {
+                s.pos += 1u64
+                break
+            }
+        } else if sep == 125u8 {
+            s.pos += 1u64
+            break
+        } else {
+            fail .UnexpectedToken { offset: s.abs_offset(), found: sep }
+        }
+    }
+
+    s.skip_ws()
+    if s.pos != hdr_bytes.len() {
+        fail .UnexpectedToken { offset: s.abs_offset(), found: hdr_bytes[s.pos] }
+    }
+
+    if !has_descr { fail .MissingDescr }
+    if !has_order { fail .MissingFortranOrder }
+    if !has_shape { fail .MissingShape }
+
+    let nd: u64 = ndim.to_u64()
+    let element_count: u64 = checked_shape_product(shape[0u64..nd])?
+    let data_len: u64 = if type_str.uses_object() {
+        buf.len() - pre.data_offset
+    } else {
+        let ib: u64 = type_str.item_bytes()?
+        checked_mul_u64(element_count, ib)?
+    }
+
+    let avail: u64 = buf.len() - pre.data_offset
+    if avail < data_len {
+        fail .DataLengthMismatch { expected: data_len, available: avail }
+    }
+    let data_end: u64 = pre.data_offset + data_len
+
+    PlainNpyView {
+        version: pre.version,
+        type_str,
+        fortran_order,
+        ndim,
+        shape,
+        element_count,
+        data_offset: pre.data_offset,
+        data: buf[pre.data_offset..data_end],
+    }
+}
+
+/// Free-function alias for `PlainNpyView.parse(buf)` (zero heap allocations).
+@inline(always)
+pub fn parse_plain_header(buf: [u8]) -> PlainNpyView from { buf } fails { NpyError } {
+    PlainNpyView.parse(buf)?
+}
+
+/// Memory axis order (`Order.C` or `Order.Fortran`).
+@inline(always)
+pub fn PlainNpyView.order(v: PlainNpyView) -> Order {
+    Order.from_fortran_bool(v.fortran_order)
+}
+
+/// Return the size of axis `axis` (`0 <= axis < ndim`).
+@inline(always)
+pub fn PlainNpyView.dim(v: PlainNpyView, axis: u8) -> u64 fails { NpyError } {
+    if axis >= v.ndim {
+        fail .IndexOutOfBounds { index: axis.to_u64(), limit: v.ndim.to_u64() }
+    }
+    v.shape[axis.to_u64()]
+}
+
+/// Fixed wire byte width per element.
+@inline(always)
+pub fn PlainNpyView.item_bytes(v: PlainNpyView) -> u64 fails { NpyError } {
+    v.type_str.item_bytes()?
+}
+
+/// Compute zero-allocation element strides in a fixed `[u64; 8]` array
+/// (entries `0..ndim` hold axis strides; entries `ndim..8` are `0`).
+pub fn PlainNpyView.strides(v: PlainNpyView) -> [u64; 8] fails { NpyError } {
+    let out: [u64; 8] = [0u64; 8]
+    let nd: u64 = v.ndim.to_u64()
+    if nd == 0u64 {
+        return out
+    }
+    if v.fortran_order {
+        let acc: u64 = 1u64
+        let i: u64 = 0u64
+        while i < nd {
+            out[i] = acc
+            acc = checked_mul_u64(acc, v.shape[i])?
+            i += 1u64
+        }
+    } else {
+        let acc: u64 = 1u64
+        let i: u64 = nd
+        while i > 0u64 {
+            i -= 1u64
+            out[i] = acc
+            acc = checked_mul_u64(acc, v.shape[i])?
+        }
+    }
+    out
+}
+
+/// Zero-allocation flat element index for multi-dimensional `coords` respecting `v.fortran_order`.
+@inline(always)
+pub fn PlainNpyView.index_flat(v: PlainNpyView, coords: [u64]) -> u64 fails { NpyError } {
+    let nd: u64 = v.ndim.to_u64()
+    index_flat(v.shape[0u64..nd], v.fortran_order, coords)?
+}
