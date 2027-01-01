@@ -1,8 +1,18 @@
 # `npy_tensor` (`Blood-Libs/npy-tensor`)
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/npy-tensor@v0.1.0 --name npy_tensor` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/npy-tensor/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/npy-tensor/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/npy-tensor@v0.1.0 --name npy_tensor`
+> **Docs & Benchmarks:** [blood-libs.github.io/npy-tensor/](https://blood-libs.github.io/npy-tensor/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Data, Formats & Docs
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.042 ms | 0.105 ms | **Blood 2.49× faster** |
+| WASM32 `Oz` gz | 8.0 KiB | 75.0 KiB | -89% |
+| Native ELF / RSS | 154.8 KiB / 1600 KiB | 564.4 KiB / 2868 KiB | -73% ELF |
+| LLVM Tests | 37/37 passed (0.89s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood (`v0.0.26`) zero-allocation binary codec for **NumPy `.npy` (NEP-1 v1.0, v2.0, v3.0)** —
 magic `\x93NUMPY`, strict Python literal dict header parser, scalar & structured compound `DType`
